@@ -3041,3 +3041,128 @@ mod storage_regressions {
         Ok(())
     }
 }
+
+#[cfg(unix)]
+mod private_editor_regressions {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn editor_copy_stays_outside_journal_and_sync() -> TestResult {
+        let (outer, _) = setup();
+        let root = outer.path().join("journal");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["init", "--git", "--encrypt"])
+            .assert()
+            .success();
+        assert!(git(&["config", "user.name", "Audit"]).status.success());
+        assert!(git(&["config", "user.email", "audit@example.invalid"])
+            .status
+            .success());
+        assert!(git(&["config", "commit.gpgsign", "false"]).status.success());
+        let remote = outer.path().join("remote.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&remote)
+            .output()?
+            .status
+            .success());
+        assert!(git(&["remote", "add", "origin", remote.to_str().unwrap()])
+            .status
+            .success());
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("private payload")
+            .assert()
+            .success();
+        fs::create_dir_all(root.join("tmp"))?;
+        fs::write(root.join("tmp/legacy.md"), "old plaintext")?;
+        fs::write(root.join("history.txt"), "old history")?;
+        assert!(git(&["add", "--force", "tmp/legacy.md", "history.txt"])
+            .status
+            .success());
+        let editor = outer.path().join("editor");
+        fs::write(
+            &editor,
+            "#!/bin/sh\nprintf '%s' \"$1\" > \"$JD_TEST_SEEN\"\n\"$JD_TEST_BIN\" sync\n",
+        )?;
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o700))?;
+        let seen = outer.path().join("seen");
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .env("TMPDIR", root.join("tmp"))
+            .env("EDITOR", editor)
+            .env("JD_TEST_BIN", env!("CARGO_BIN_EXE_jd"))
+            .env("JD_TEST_SEEN", &seen)
+            .args(["edit", "--last"])
+            .assert()
+            .success();
+        let work_path = PathBuf::from(fs::read_to_string(seen)?);
+        assert!(!work_path.starts_with(root.canonicalize()?));
+        assert!(!work_path.exists());
+        let tracked = String::from_utf8(git(&["ls-files"]).stdout)?;
+        for private in [
+            "tmp/",
+            "history.txt",
+            ".jd.lock",
+            "identity.txt",
+            "config.toml",
+        ] {
+            assert!(!tracked.contains(private), "{tracked}");
+        }
+        assert!(root.join("tmp/legacy.md").exists());
+        assert!(root.join("history.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn editor_conflict_retains_work_without_overwriting_note() -> TestResult {
+        let (outer, root) = setup();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("original")
+            .assert()
+            .success();
+        let editor = outer.path().join("editor");
+        fs::write(&editor, "#!/bin/sh\nprintf '%s' \"$1\" > \"$JD_TEST_SEEN\"\nprintf 'my edit' > \"$1\"\n\"$JD_TEST_BIN\" append --last concurrent\n")?;
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o700))?;
+        let seen = outer.path().join("seen");
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .env("EDITOR", editor)
+            .env("JD_TEST_BIN", env!("CARGO_BIN_EXE_jd"))
+            .env("JD_TEST_SEEN", &seen)
+            .args(["edit", "--last"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Note changed while the editor was open",
+            ));
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["show", "--last"])
+            .assert()
+            .success()
+            .stdout("original\nconcurrent\n");
+        let retained = PathBuf::from(fs::read_to_string(seen)?);
+        assert_eq!(fs::read_to_string(&retained)?, "my edit");
+        assert_eq!(fs::metadata(&retained)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(retained.parent().unwrap())?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(retained.parent().unwrap())?;
+        Ok(())
+    }
+}

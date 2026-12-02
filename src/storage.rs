@@ -24,12 +24,14 @@ pub fn with_journal_lock<T>(action: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 pub fn private_temp_dir(parent: &Path, prefix: &str) -> Result<TempDir> {
-    let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
+    let dir = builder.tempdir_in(parent)?;
     Ok(dir)
 }
 
@@ -75,4 +77,22 @@ pub fn create_note(path: &Path, bytes: &[u8]) -> Result<bool> {
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e.error.into()),
     }
+}
+
+/// Never put plaintext working copies inside the journal, even if TMPDIR
+/// points there. Canonical paths also catch symlink aliases of the journal.
+pub fn private_editor_dir() -> Result<TempDir> {
+    let root = crate::helpers::get_jd_dir_root()?.canonicalize()?;
+    let candidates = [
+        Some(std::env::temp_dir()),
+        root.parent().map(Path::to_path_buf),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Ok(parent) = candidate.canonicalize() {
+            if !parent.starts_with(&root) {
+                return private_temp_dir(&parent, "jd-edit-");
+            }
+        }
+    }
+    anyhow::bail!("No private temporary location outside the journal is available")
 }

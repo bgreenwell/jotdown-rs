@@ -45,7 +45,15 @@ fn ensure_gitignore(root_dir: &Path) -> Result<bool> {
     };
 
     let mut updated = existing.clone();
-    for entry in ["identity.txt", "config.toml"] {
+    for entry in [
+        "identity.txt",
+        "config.toml",
+        "/tmp/",
+        "/history.txt",
+        "/.jd.lock",
+        "/.jd-import-*/",
+        "**/.jd-write-*",
+    ] {
         if !existing.lines().any(|line| line.trim() == entry) {
             if !updated.is_empty() && !updated.ends_with('\n') {
                 updated.push('\n');
@@ -231,22 +239,60 @@ pub fn command_sync() -> Result<()> {
         );
     }
 
+    ensure_gitignore(&root_dir)?;
     println!("Staging all changes...");
-    run_git(&root_dir, &["add", "."])?;
+    let candidates = Command::new("git")
+        .current_dir(&root_dir)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .map_err(git_not_found)?;
+    if !candidates.status.success() {
+        bail!("Could not enumerate files to stage");
+    }
+    let candidates = String::from_utf8(candidates.stdout)?;
+    let public: Vec<&str> = candidates
+        .split('\0')
+        .filter(|p| !p.is_empty() && !is_private_git_path(p))
+        .collect();
+    for chunk in public.chunks(128) {
+        let mut args = vec!["--literal-pathspecs", "add", "-A", "--"];
+        args.extend_from_slice(chunk);
+        run_git(&root_dir, &args)?;
+    }
 
-    // Never sync the private key or config, even when .gitignore is missing
-    // (e.g. the repo was created by hand rather than `jd init --git`).
-    run_git(
-        &root_dir,
-        &[
+    // Ignore rules do not protect already-tracked paths. Remove sensitive
+    // entries from the index while preserving the files on disk.
+    let tracked = Command::new("git")
+        .current_dir(&root_dir)
+        .args(["ls-files", "-z"])
+        .output()
+        .map_err(git_not_found)?;
+    if !tracked.status.success() {
+        bail!("Could not inspect tracked files");
+    }
+    let tracked = String::from_utf8(tracked.stdout)?;
+    let private: Vec<&str> = tracked
+        .split('\0')
+        .filter(|p| is_private_git_path(p))
+        .collect();
+    if !private.is_empty() {
+        let mut args = vec![
+            "--literal-pathspecs",
             "rm",
             "--cached",
-            "--ignore-unmatch",
+            "--force",
             "--quiet",
-            "identity.txt",
-            "config.toml",
-        ],
-    )?;
+            "--",
+        ];
+        args.extend(private);
+        run_git(&root_dir, &args)?;
+    }
 
     let commit_message = format!("jd sync: {}", Local::now().to_rfc2822());
     // Use the user's own git identity (global/local config, signing keys,
@@ -316,4 +362,13 @@ pub fn command_sync() -> Result<()> {
 
     println!("Sync complete.");
     Ok(())
+}
+
+pub(crate) fn is_private_git_path(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or("");
+    matches!(
+        first,
+        "identity.txt" | "config.toml" | "history.txt" | ".jd.lock" | "tmp"
+    ) || first.starts_with(".jd-import-")
+        || path.split('/').any(|part| part.starts_with(".jd-write-"))
 }

@@ -329,9 +329,7 @@ pub fn edit_note_file(path: &Path) -> Result<()> {
     let editor = get_editor()?;
     let (original, content) =
         crate::storage::with_journal_lock(|| Ok((fs::read(path)?, read_note_file(path)?)))?;
-    let tmp_root = get_jd_dir_root()?.join("tmp");
-    fs::create_dir_all(&tmp_root)?;
-    let work = crate::storage::private_temp_dir(&tmp_root, "jd-edit-")?;
+    let work = crate::storage::private_editor_dir()?;
     let tmp_path = work.path().join("note.md");
     write_private_file(&tmp_path, content.as_bytes())?;
     let result = (|| {
