@@ -3338,3 +3338,29 @@ fn fence_prefixes_in_plain_markdown_are_not_frontmatter() -> TestResult {
         .stdout(content);
     Ok(())
 }
+
+#[test]
+fn unicode_names_and_large_suffixes_remain_usable() -> TestResult {
+    let (_temp, root) = setup();
+    for filename in [
+        "日本語のメモ.md",
+        "éééa-1.md",
+        "2026-12-02-120000-4294967295.md",
+        "ordinary.md",
+    ] {
+        fs::write(root.join("notebooks/default").join(filename), "body")?;
+    }
+    for args in [
+        vec!["list", "100"],
+        vec!["week"],
+        vec!["on", "2026-12-01..2026-12-31"],
+        vec!["show", "éééa"],
+    ] {
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(args)
+            .assert()
+            .success();
+    }
+    Ok(())
+}

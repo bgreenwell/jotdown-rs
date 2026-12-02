@@ -280,10 +280,11 @@ pub fn command_by_week(entries_dir: &Path, compile: bool, format: OutputFormat) 
 
 /// Extracts the date from a jd-generated note ID (`YYYY-MM-DD…`), if any.
 fn note_date_from_id(id: &str) -> Option<NaiveDate> {
-    if id.len() < 10 {
+    let prefix = id.get(..10)?;
+    if !prefix.is_ascii() {
         return None;
     }
-    NaiveDate::parse_from_str(&id[0..10], "%Y-%m-%d").ok()
+    NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
 }
 
 pub fn command_on(

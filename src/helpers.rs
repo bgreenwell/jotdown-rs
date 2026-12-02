@@ -425,17 +425,18 @@ pub fn read_note_file(path: &Path) -> Result<String> {
 /// Sort key that orders same-second collision files (`…-HHMMSS-1.md`) after
 /// their base file (`…-HHMMSS.md`); plain byte order compares `-` before `.`
 /// and would put the *later* note first.
-pub fn note_sort_key(path: &Path) -> (String, u32) {
+pub fn note_sort_key(path: &Path) -> (String, u64) {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     if let Some((base, suffix)) = stem.rsplit_once('-') {
         if let Ok(n) = suffix.parse::<u32>() {
-            // Only treat it as a collision suffix when the base ends in the
-            // 6-digit time component of jd's generated filenames.
-            if base.len() >= 6 && base[base.len() - 6..].chars().all(|c| c.is_ascii_digit()) {
-                return (base.to_string(), n + 1);
+            if base.len() == 17
+                && base.is_ascii()
+                && chrono::NaiveDateTime::parse_from_str(base, "%Y-%m-%d-%H%M%S").is_ok()
+            {
+                return (base.to_string(), u64::from(n) + 1);
             }
         }
     }
