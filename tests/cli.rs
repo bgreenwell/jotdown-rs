@@ -3166,3 +3166,61 @@ mod private_editor_regressions {
         Ok(())
     }
 }
+
+mod history_regressions {
+    use super::*;
+
+    #[test]
+    fn plaintext_history_is_journal_specific_and_private() -> TestResult {
+        let (_temp, root) = setup();
+        let (_other, other) = setup();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("shell")
+            .write_stdin("history marker\nexit\n")
+            .assert()
+            .success();
+        assert!(fs::read_to_string(root.join("history.txt"))?.contains("history marker"));
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &other)
+            .arg("shell")
+            .write_stdin("exit\n")
+            .assert()
+            .success();
+        assert!(!fs::read_to_string(other.join("history.txt"))?.contains("history marker"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(root.join("history.txt"))?.permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encryption_never_persists_shell_input() -> TestResult {
+        for enabled_before_start in [false, true] {
+            let (_temp, root) = setup();
+            if enabled_before_start {
+                Command::cargo_bin("jd")?
+                    .env("JD_DIR", &root)
+                    .args(["init", "--encrypt"])
+                    .assert()
+                    .success();
+            }
+            Command::cargo_bin("jd")?
+                .env("JD_DIR", &root)
+                .arg("shell")
+                .write_stdin("init --encrypt\nprivate marker\ndecrypt --force\nexit\n")
+                .assert()
+                .success();
+            assert!(
+                !root.join("history.txt").exists(),
+                "session must remain memory-only after decrypt"
+            );
+        }
+        Ok(())
+    }
+}

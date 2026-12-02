@@ -133,17 +133,23 @@ pub fn command_shell() -> Result<()> {
     rl.set_helper(Some(helper));
     rl.set_completion_type(CompletionType::List);
 
-    let history_path = dirs::data_local_dir().map(|p| p.join("jd").join("history.txt"));
-    if let Some(ref path) = history_path {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    let history_path = helpers::get_jd_dir_root()?.join("history.txt");
+    let mut persist_history = crate::storage::with_journal_lock(|| {
+        let enabled = helpers::encryption_recipient()?.is_none();
+        if enabled && history_path.is_file() {
+            rl.load_history(&history_path)?;
         }
-        let _ = rl.load_history(path);
-    }
+        Ok(enabled)
+    })?;
 
     println!("{startup_message}");
 
     loop {
+        helpers::invalidate_crypto_cache();
+        if persist_history && helpers::encryption_recipient()?.is_some() {
+            rl.clear_history()?;
+            persist_history = false;
+        }
         let prompt = format!("\x1b[1m\x1b[35mjd\x1b[0m(\x1b[33m{active_notebook}\x1b[0m)> ");
         let readline = rl.readline(&prompt);
 
@@ -230,9 +236,20 @@ pub fn command_shell() -> Result<()> {
         }
     }
 
-    if let Some(ref path) = history_path {
-        let _ = rl.save_history(path);
-    }
+    crate::storage::with_journal_lock(|| {
+        if persist_history && helpers::encryption_recipient()?.is_none() {
+            let work = crate::storage::private_temp_dir(
+                &helpers::get_jd_dir_root()?,
+                ".jd-write-history-",
+            )?;
+            let path = work.path().join("history.txt");
+            rl.save_history(&path)?;
+            if path.exists() {
+                crate::storage::atomic_write(&history_path, &fs::read(path)?)?;
+            }
+        }
+        Ok(())
+    })?;
     println!("Exiting jd shell.");
     Ok(())
 }
