@@ -53,31 +53,43 @@ pub const FRONTMATTER_FENCE: &str = "+++";
 /// transparently migrates to `+++`.
 const LEGACY_FRONTMATTER_FENCE: &str = "---";
 
-/// If `content` opens with a recognized frontmatter fence, returns
-/// `(frontmatter_str, byte offset where the body begins)`. The offset skips
-/// the closing fence, its newline, and any following blank lines. Returns
-/// `None` if there's no frontmatter block (or no matching closing fence).
+/// Match complete fence lines and return the exact suffix after the closing
+/// line. Blank lines and Markdown indentation belong to the body, not TOML.
 fn split_frontmatter(content: &str) -> Option<(&str, usize)> {
-    for fence in [FRONTMATTER_FENCE, LEGACY_FRONTMATTER_FENCE] {
-        if let Some(after_open) = content.strip_prefix(fence) {
-            if let Some(rel) = after_open.find(&format!("\n{fence}")) {
-                let frontmatter_str = &after_open[..rel];
-                let mut body_start = fence.len() + rel + fence.len() + 1;
-                while content[body_start..].starts_with('\n') {
-                    body_start += 1;
-                }
-                return Some((frontmatter_str, body_start));
-            }
+    let mut lines = content.split_inclusive('\n');
+    let opening = lines.next()?;
+    let fence = opening.trim_end_matches(['\r', '\n']);
+    if ![FRONTMATTER_FENCE, LEGACY_FRONTMATTER_FENCE].contains(&fence) {
+        return None;
+    }
+    let start = opening.len();
+    let mut offset = start;
+    for line in lines {
+        if line.trim_end_matches(['\r', '\n']) == fence {
+            return Some((&content[start..offset], offset + line.len()));
         }
+        offset += line.len();
     }
     None
+}
+
+fn skip_blank_lines(content: &str, mut offset: usize) -> usize {
+    loop {
+        if content[offset..].starts_with("\r\n") {
+            offset += 2;
+        } else if content[offset..].starts_with('\n') {
+            offset += 1;
+        } else {
+            return offset;
+        }
+    }
 }
 
 /// Byte offset in `content` where the body begins, past a recognized
 /// frontmatter fence (`+++`, or the legacy `---`) — or `None` if `content`
 /// has no frontmatter block at all.
 pub fn frontmatter_body_offset(content: &str) -> Option<usize> {
-    split_frontmatter(content).map(|(_, offset)| offset)
+    split_frontmatter(content).map(|(_, offset)| skip_blank_lines(content, offset))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -88,6 +100,8 @@ pub struct Note {
     pub frontmatter: Frontmatter,
     pub content: String,
     pub tasks: Vec<Task>,
+    #[serde(skip)]
+    body_prefix: String,
 }
 
 impl Note {
@@ -97,8 +111,8 @@ impl Note {
     pub fn save(&self) -> Result<()> {
         let frontmatter_str = toml::to_string(&self.frontmatter)?;
         let content = format!(
-            "{FRONTMATTER_FENCE}\n{frontmatter_str}{FRONTMATTER_FENCE}\n\n{}",
-            self.content
+            "{FRONTMATTER_FENCE}\n{frontmatter_str}{FRONTMATTER_FENCE}\n{}{}",
+            self.body_prefix, self.content
         );
         write_note_file(&self.path, &content)
     }
@@ -502,13 +516,24 @@ pub fn parse_note_from_file(path: &Path, notebook_name: &str) -> Result<Note> {
     let file_content =
         read_note_file(path).with_context(|| format!("Could not read file: {path:?}"))?;
 
-    let (frontmatter, content_str) =
+    let (frontmatter, body_prefix, content_str) =
         if let Some((frontmatter_str, body_start)) = split_frontmatter(&file_content) {
             let fm: Frontmatter = toml::from_str(frontmatter_str)
                 .with_context(|| format!("Failed to parse TOML frontmatter in {path:?}"))?;
-            (fm, file_content[body_start..].trim().to_string())
+            {
+                let content_start = skip_blank_lines(&file_content, body_start);
+                (
+                    fm,
+                    file_content[body_start..content_start].to_string(),
+                    file_content[content_start..].to_string(),
+                )
+            }
         } else {
-            (Frontmatter::default(), file_content.clone())
+            (
+                Frontmatter::default(),
+                "\n".to_string(),
+                file_content.clone(),
+            )
         };
 
     let mut tasks = Vec::new();
@@ -534,6 +559,7 @@ pub fn parse_note_from_file(path: &Path, notebook_name: &str) -> Result<Note> {
         frontmatter,
         content: content_str,
         tasks,
+        body_prefix,
     })
 }
 

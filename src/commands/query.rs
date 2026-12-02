@@ -334,7 +334,7 @@ pub fn command_show(note_path: PathBuf, raw: bool) -> Result<()> {
 
     if raw {
         if let Some(body_start) = helpers::frontmatter_body_offset(&content) {
-            print!("{}", content[body_start..].trim_start());
+            print!("{}", &content[body_start..]);
         } else {
             print!("{content}");
         }

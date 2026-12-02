@@ -3284,3 +3284,57 @@ fn sync_retries_failed_push_without_new_changes() -> TestResult {
     assert!(String::from_utf8(remote_refs.stdout)?.contains(String::from_utf8(commit)?.trim()));
     Ok(())
 }
+
+#[test]
+fn metadata_edits_preserve_exact_body_suffix() -> TestResult {
+    for fence in ["+++", "---"] {
+        for body in ["\n    code\n\n", "\r\n\r\n\tcode  \r\n", "    code", "\n"] {
+            let (_temp, root) = setup();
+            let note = root.join("notebooks/default/example.md");
+            fs::write(
+                &note,
+                format!("{fence}\r\ntitle = \"Old\"\r\n{fence}\r\n{body}"),
+            )?;
+            for args in [
+                vec!["pin", "--last"],
+                vec!["tag", "add", "--last", "tag"],
+                vec!["property", "set", "--last", "key", "value"],
+                vec!["rename", "--last", "renamed"],
+            ] {
+                Command::cargo_bin("jd")?
+                    .env("JD_DIR", &root)
+                    .args(args)
+                    .assert()
+                    .success();
+                let path = if note.exists() {
+                    note.clone()
+                } else {
+                    root.join("notebooks/default/renamed.md")
+                };
+                let raw = fs::read_to_string(path)?;
+                let suffix = raw
+                    .strip_prefix("+++\n")
+                    .unwrap()
+                    .split_once("+++\n")
+                    .unwrap()
+                    .1;
+                assert_eq!(suffix, body);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fence_prefixes_in_plain_markdown_are_not_frontmatter() -> TestResult {
+    let (_temp, root) = setup();
+    let content = "++++ heading\nordinary content\n+++not a fence\n";
+    fs::write(root.join("notebooks/default/example.md"), content)?;
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["show", "--last", "--raw"])
+        .assert()
+        .success()
+        .stdout(content);
+    Ok(())
+}
