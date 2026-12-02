@@ -112,22 +112,25 @@ struct Config {
 
 /// Honors the `$JD_DIR` environment variable if set, otherwise uses the platform-specific
 /// user config directory. It also triggers the one-time migration for legacy installations.
-pub fn get_jd_dir_root() -> Result<PathBuf> {
+pub fn resolve_jd_dir_root() -> Result<PathBuf> {
     let path = match env::var("JD_DIR") {
         Ok(val) => PathBuf::from(val),
         Err(_) => dirs::config_dir()
             .with_context(|| "Could not find a valid config directory.")?
             .join("jd"),
     };
-    if !path.exists() {
-        fs::create_dir_all(&path)?;
-    }
-
-    // Call the migration check every time the root is requested.
-    // This function is cheap and will only perform the migration once.
-    handle_legacy_migration(&path)?;
-
     Ok(path)
+}
+
+pub fn get_jd_dir_root() -> Result<PathBuf> {
+    let path = resolve_jd_dir_root()?;
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+/// Called once at startup while holding the journal lock.
+pub fn initialize_journal() -> Result<()> {
+    handle_legacy_migration(&get_jd_dir_root()?)
 }
 
 /// Handles the one-time migration from the old `entries` directory structure.
@@ -317,46 +320,20 @@ pub fn encryption_recipient() -> Result<Option<String>> {
 /// Writes `contents` to `path` readable only by the owner (0o600 on Unix).
 /// Used for the age private key and for plaintext temp files during editing.
 pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents)?;
-    }
-    #[cfg(not(unix))]
-    fs::write(path, contents)?;
-    Ok(())
+    crate::storage::atomic_write(path, contents)
 }
 
-/// Opens a note in the user's editor. When encryption is enabled, the note is
-/// decrypted to a private temporary file for editing and re-encrypted after
-/// the editor exits — the editor never sees ciphertext, and the note is never
-/// left unencrypted on disk.
+/// Edit a private working copy without holding the journal lock while the
+/// editor runs. Refuse to replace a note changed by another process.
 pub fn edit_note_file(path: &Path) -> Result<()> {
     let editor = get_editor()?;
-
-    if encryption_recipient()?.is_none() {
-        let status = std::process::Command::new(&editor).arg(path).status()?;
-        if !status.success() {
-            bail!("Editor exited with a non-zero status.");
-        }
-        return Ok(());
-    }
-
-    let tmp_dir = get_jd_dir_root()?.join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
-    let filename = path
-        .file_name()
-        .ok_or_else(|| anyhow!("Invalid note path: {path:?}"))?;
-    let tmp_path = tmp_dir.join(filename);
-    let content = read_note_file(path)?;
+    let (original, content) =
+        crate::storage::with_journal_lock(|| Ok((fs::read(path)?, read_note_file(path)?)))?;
+    let tmp_root = get_jd_dir_root()?.join("tmp");
+    fs::create_dir_all(&tmp_root)?;
+    let work = crate::storage::private_temp_dir(&tmp_root, "jd-edit-")?;
+    let tmp_path = work.path().join("note.md");
     write_private_file(&tmp_path, content.as_bytes())?;
-
     let result = (|| {
         let status = std::process::Command::new(&editor)
             .arg(&tmp_path)
@@ -365,36 +342,45 @@ pub fn edit_note_file(path: &Path) -> Result<()> {
             bail!("Editor exited with a non-zero status.");
         }
         let edited = fs::read_to_string(&tmp_path)?;
-        write_note_file(path, &edited)
+        crate::storage::with_journal_lock(|| {
+            if fs::read(path).ok().as_deref() != Some(original.as_slice()) {
+                bail!("Note changed while the editor was open; original was not overwritten.");
+            }
+            write_note_file(path, &edited)
+        })
     })();
-    // Best-effort removal of the plaintext temp file, even if editing failed.
-    let _ = fs::remove_file(&tmp_path);
-    result
+    if let Err(error) = result {
+        let recovery = work.keep().join("note.md");
+        return Err(error.context(format!(
+            "Unsaved edits retained privately at {}",
+            recovery.display()
+        )));
+    }
+    Ok(())
 }
 
-/// Writes content to a note file, encrypting it if encryption is enabled.
-pub fn write_note_file(path: &Path, content: &str) -> Result<()> {
+/// Encode completely before touching the destination file.
+pub fn encode_note(content: &str) -> Result<Vec<u8>> {
     let (config, _) = cached_crypto_state()?;
-
     if let Some(recipient_str) = config.recipient {
         let recipient: Recipient = recipient_str
             .parse()
             .map_err(|e| anyhow!("Failed to parse recipient from config: {}", e))?;
-        let encrypted_bytes = {
-            let encryptor = Encryptor::with_recipients(vec![Box::new(recipient)]);
-            let mut encrypted = vec![];
-            let mut writer = encryptor
-                .ok_or_else(|| anyhow!("Failed to create encryptor: recipient list was empty"))?
-                .wrap_output(&mut encrypted)?;
-            writer.write_all(content.as_bytes())?;
-            writer.finish()?;
-            encrypted
-        };
-        fs::write(path, encrypted_bytes)?;
+        let encryptor = Encryptor::with_recipients(vec![Box::new(recipient)])
+            .ok_or_else(|| anyhow!("Failed to create encryptor"))?;
+        let mut encrypted = vec![];
+        let mut writer = encryptor.wrap_output(&mut encrypted)?;
+        writer.write_all(content.as_bytes())?;
+        writer.finish()?;
+        Ok(encrypted)
     } else {
-        fs::write(path, content)?;
+        Ok(content.as_bytes().to_vec())
     }
-    Ok(())
+}
+
+/// Callers hold the journal lock across the entire read/modify/write operation.
+pub fn write_note_file(path: &Path, content: &str) -> Result<()> {
+    crate::storage::atomic_write(path, &encode_note(content)?)
 }
 
 /// Reads content from a note file, decrypting it if necessary.

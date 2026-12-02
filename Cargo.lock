@@ -1333,6 +1333,7 @@ dependencies = [
  "clap 4.5.39",
  "crossbeam-channel",
  "dirs",
+ "fd-lock",
  "predicates",
  "rand",
  "rustyline",

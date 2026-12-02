@@ -9,6 +9,7 @@ All notable changes to this project are documented in this file. The format is b
 - `jd notebook use <name> --shell <bash|zsh|fish|powershell>` emits shell-appropriate syntax for switching notebooks; previously only bash/zsh syntax was ever printed, silently producing invalid output in fish and PowerShell despite Windows being a supported platform.
 
 ### Fixed
+- Concurrent captures and note updates now retain every successful write. Note replacement is atomic, and editing detects intervening changes instead of overwriting them.
 - `jd new` and `jd edit` now decrypt notes to a private temp file for editing and re-encrypt afterward; previously the editor was shown raw ciphertext and saved notes were silently left unencrypted.
 - The encryption identity file is now created readable only by the owner (0600) instead of world-readable.
 - `jd sync` never stages `identity.txt` or `config.toml`, even when the git repository was created by hand without a `.gitignore`.

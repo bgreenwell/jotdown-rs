@@ -135,7 +135,7 @@ pub fn command_init(git: bool, encrypt: bool) -> Result<()> {
 
             let config_path = root_dir.join("config.toml");
             let config_str = format!("recipient = \"{recipient}\"");
-            fs::write(config_path, config_str)?;
+            helpers::write_private_file(&config_path, config_str.as_bytes())?;
             println!("Saved public key to config.toml.");
             println!("\nYour public key (recipient) is: {recipient}");
 
@@ -201,7 +201,7 @@ pub fn command_decrypt(force: bool) -> Result<()> {
                         reader
                             .decrypt(identities.iter().map(|i| i.as_ref()))?
                             .read_to_end(&mut decrypted_bytes)?;
-                        fs::write(&path, decrypted_bytes)?;
+                        crate::storage::atomic_write(&path, &decrypted_bytes)?;
                         println!("  - Decrypted {:?}", path.file_name().unwrap());
                     }
                 }

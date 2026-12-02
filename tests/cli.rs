@@ -2951,3 +2951,93 @@ mod done_command {
         Ok(())
     }
 }
+
+mod storage_regressions {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_captures_retain_every_payload() -> TestResult {
+        for encrypted in [false, true] {
+            let (_temp, root) = setup();
+            if encrypted {
+                Command::cargo_bin("jd")?
+                    .env("JD_DIR", &root)
+                    .args(["init", "--encrypt"])
+                    .assert()
+                    .success();
+            }
+            let barrier = Arc::new(Barrier::new(24));
+            let threads: Vec<_> = (0..24)
+                .map(|i| {
+                    let root = root.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        Command::cargo_bin("jd")
+                            .unwrap()
+                            .env("JD_DIR", root)
+                            .arg(format!("payload-{i}"))
+                            .assert()
+                            .success();
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().expect("capture thread failed");
+            }
+            let output = Command::cargo_bin("jd")?
+                .env("JD_DIR", &root)
+                .args(["list", "100", "--format", "json"])
+                .output()?;
+            assert!(output.status.success());
+            let notes: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            let contents: HashSet<_> = notes
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(contents.len(), 24);
+            for i in 0..24 {
+                assert!(contents.contains(format!("payload-{i}").as_str()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_daily_appends_retain_every_message() -> TestResult {
+        let (_temp, root) = setup();
+        let barrier = Arc::new(Barrier::new(24));
+        let threads: Vec<_> = (0..24)
+            .map(|i| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Command::cargo_bin("jd")
+                        .unwrap()
+                        .env("JD_DIR", root)
+                        .args(["daily", &format!("message-{i}")])
+                        .assert()
+                        .success();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("append thread failed");
+        }
+        let output = Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["show", "--last", "--raw"])
+            .output()?;
+        let body = String::from_utf8(output.stdout)?;
+        let lines: HashSet<_> = body.lines().collect();
+        for i in 0..24 {
+            assert!(lines.contains(format!("message-{i}").as_str()));
+        }
+        Ok(())
+    }
+}

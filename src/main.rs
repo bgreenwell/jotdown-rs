@@ -1,6 +1,7 @@
 mod cli;
 mod commands;
 mod helpers;
+mod storage;
 
 use anyhow::Result;
 use clap::Parser;
@@ -8,6 +9,15 @@ use cli::Commands;
 use std::path::PathBuf;
 
 pub fn run_command(command: Commands, entries_dir: PathBuf) -> Result<()> {
+    helpers::invalidate_crypto_cache();
+    if matches!(command, Commands::New { .. } | Commands::Edit { .. }) {
+        run_command_inner(command, entries_dir)
+    } else {
+        storage::with_journal_lock(|| run_command_inner(command, entries_dir))
+    }
+}
+
+fn run_command_inner(command: Commands, entries_dir: PathBuf) -> Result<()> {
     match command {
         Commands::Task { message } => commands::command_task(&entries_dir, &message)?,
         Commands::New {
@@ -107,6 +117,7 @@ pub fn run_command(command: Commands, entries_dir: PathBuf) -> Result<()> {
 /// The main entrypoint for the jd application.
 fn main() -> Result<()> {
     let cli = cli::Cli::parse();
+    storage::with_journal_lock(helpers::initialize_journal)?;
 
     match cli.command {
         Some(command) => {

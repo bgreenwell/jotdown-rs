@@ -9,25 +9,29 @@ use uuid::Uuid;
 
 use crate::helpers::{self, get_templates_dir, Frontmatter};
 
-/// Builds a fresh note path for the current moment, appending a `-N` suffix
-/// if a note from the same second already exists.
-fn unique_note_path(entries_dir: &Path) -> PathBuf {
+/// Atomically publishes a fresh note, retrying filename collisions.
+fn create_note(entries_dir: &Path, content: &str) -> Result<PathBuf> {
     let base = Local::now().format("%Y-%m-%d-%H%M%S").to_string();
-    let candidate = entries_dir.join(format!("{base}.md"));
-    if !candidate.exists() {
-        return candidate;
-    }
-    let mut n = 1u32;
-    loop {
-        let candidate = entries_dir.join(format!("{base}-{n}.md"));
-        if !candidate.exists() {
-            return candidate;
+    let encoded = helpers::encode_note(content)?;
+    for n in 0..=u32::MAX {
+        let filename = if n == 0 {
+            format!("{base}.md")
+        } else {
+            format!("{base}-{n}.md")
+        };
+        let path = entries_dir.join(filename);
+        if crate::storage::create_note(&path, &encoded)? {
+            return Ok(path);
         }
-        n += 1;
     }
+    anyhow::bail!("No available note filename for {base}")
 }
 
 pub fn command_down(entries_dir: &Path, message: &str, tags: Option<Vec<String>>) -> Result<()> {
+    crate::storage::with_journal_lock(|| command_down_locked(entries_dir, message, tags))
+}
+
+fn command_down_locked(entries_dir: &Path, message: &str, tags: Option<Vec<String>>) -> Result<()> {
     let mut content = String::new();
     if let Some(tags) = tags {
         if !tags.is_empty() {
@@ -46,8 +50,7 @@ pub fn command_down(entries_dir: &Path, message: &str, tags: Option<Vec<String>>
     }
     content.push_str(message);
     println!("Jotting down: \"{message}\"");
-    let file_path = unique_note_path(entries_dir);
-    helpers::write_note_file(&file_path, &content)?;
+    let file_path = create_note(entries_dir, &content)?;
     println!("Successfully saved to {file_path:?}");
     Ok(())
 }
@@ -64,8 +67,7 @@ pub fn command_task(entries_dir: &Path, message: &str) -> Result<()> {
         }
     }
     println!("Jotting down task: \"{message}\"");
-    let file_path = unique_note_path(entries_dir);
-    helpers::write_note_file(&file_path, &task_content)?;
+    let file_path = create_note(entries_dir, &task_content)?;
     println!("Successfully saved to {file_path:?}");
     Ok(())
 }
@@ -78,7 +80,6 @@ pub fn command_new(
     // Fail early, before creating the note file, if no editor is available.
     helpers::get_editor()?;
     let now = Local::now();
-    let file_path = unique_note_path(entries_dir);
     let mut tpl_name = template_name.unwrap_or_else(|| "default".to_string());
     if !tpl_name.ends_with(".md") {
         tpl_name.push_str(".md");
@@ -139,16 +140,19 @@ pub fn command_new(
             }
         }
     }
-    helpers::write_note_file(&file_path, &initial_content)?;
+    let file_path =
+        crate::storage::with_journal_lock(|| create_note(entries_dir, &initial_content))?;
     helpers::edit_note_file(&file_path)?;
-    let final_content = helpers::read_note_file(&file_path)?;
-    if final_content.trim().is_empty() {
-        fs::remove_file(&file_path)?;
-        println!("Empty jot discarded.");
-    } else {
-        println!("Successfully saved to {file_path:?}");
-    }
-    Ok(())
+    crate::storage::with_journal_lock(|| {
+        let final_content = helpers::read_note_file(&file_path)?;
+        if final_content.trim().is_empty() {
+            fs::remove_file(&file_path)?;
+            println!("Empty jot discarded.");
+        } else {
+            println!("Successfully saved to {file_path:?}");
+        }
+        Ok(())
+    })
 }
 
 pub fn command_edit(note_path: PathBuf) -> Result<()> {
