@@ -3436,3 +3436,183 @@ mod transactional_import_regressions {
         Ok(())
     }
 }
+
+mod doctor_regressions {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    fn snapshot(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+        fn walk(
+            root: &Path,
+            path: &Path,
+            out: &mut BTreeMap<PathBuf, Vec<u8>>,
+        ) -> std::io::Result<()> {
+            for entry in fs::read_dir(path)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    walk(root, &path, out)?;
+                } else {
+                    out.insert(path.strip_prefix(root).unwrap().into(), fs::read(path)?);
+                }
+            }
+            Ok(())
+        }
+        let mut result = BTreeMap::new();
+        walk(root, root, &mut result)?;
+        Ok(result)
+    }
+
+    #[test]
+    fn doctor_does_not_initialize_or_migrate() -> TestResult {
+        let (temp, _) = setup();
+        let missing = temp.path().join("missing");
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &missing)
+            .arg("doctor")
+            .assert()
+            .code(1);
+        assert!(!missing.exists());
+        let legacy = temp.path().join("legacy");
+        fs::create_dir_all(legacy.join("entries"))?;
+        fs::write(legacy.join("entries/note.md"), "body")?;
+        let before = snapshot(&legacy)?;
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &legacy)
+            .arg("doctor")
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("legacy_layout"));
+        assert_eq!(snapshot(&legacy)?, before);
+        assert!(!legacy.join("notebooks").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_reports_problems_without_leaking_contents_or_writing() -> TestResult {
+        let (_temp, root) = setup();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["init", "--encrypt"])
+            .assert()
+            .success();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("secret note marker")
+            .assert()
+            .success();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("doctor")
+            .assert()
+            .success();
+        fs::write(
+            root.join("notebooks/default/bad.md"),
+            "+++\nSECRET_INVALID_TOML\n+++\nbody",
+        )?;
+        fs::create_dir(root.join("tmp"))?;
+        fs::write(root.join("tmp/leftover.md"), "SECRET_TEMP_CONTENT")?;
+        fs::write(root.join("history.txt"), "SECRET_HISTORY")?;
+        fs::write(
+            root.join("config.toml"),
+            "recipient = \"invalid-recipient\"",
+        )?;
+        let before = snapshot(&root)?;
+        let output = Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["doctor", "--format", "json"])
+            .assert()
+            .code(1)
+            .get_output()
+            .stdout
+            .clone();
+        let report: serde_json::Value = serde_json::from_slice(&output)?;
+        let codes: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["code"].as_str().unwrap())
+            .collect();
+        for code in [
+            "invalid_recipient",
+            "key_mismatch",
+            "plaintext_temporary_files",
+            "plaintext_history",
+            "malformed_note",
+        ] {
+            assert!(codes.contains(&code), "missing {code}");
+        }
+        assert!(!String::from_utf8(output)?.contains("SECRET"));
+        assert_eq!(snapshot(&root)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_reports_unpushed_commits_without_touching_git() -> TestResult {
+        let (temp, _) = setup();
+        let root = temp.path().join("journal");
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["init", "--git"])
+            .assert()
+            .success();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        for (key, value) in [
+            ("user.name", "Audit"),
+            ("user.email", "audit@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            assert!(git(&["config", key, value]).status.success());
+        }
+        let remote = temp.path().join("remote.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&remote)
+            .output()?
+            .status
+            .success());
+        assert!(git(&["remote", "add", "origin", remote.to_str().unwrap()])
+            .status
+            .success());
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("sync")
+            .assert()
+            .success();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("pending")
+            .assert()
+            .success();
+        assert!(git(&["add", "notebooks"]).status.success());
+        assert!(git(&["commit", "-m", "pending"]).status.success());
+        let before = snapshot(&root)?;
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("doctor")
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("unpushed_commits"));
+        assert_eq!(snapshot(&root)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_distinguishes_inspection_errors() -> TestResult {
+        let (_temp, root) = setup();
+        fs::create_dir(root.join("config.toml"))?;
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("doctor")
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("inspection_failed"));
+        Ok(())
+    }
+}

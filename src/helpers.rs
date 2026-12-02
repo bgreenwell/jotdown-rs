@@ -513,16 +513,20 @@ pub fn note_id_from_path(path: &Path) -> String {
 
 /// Parses a file into a `Note` struct, separating frontmatter from content.
 pub fn parse_note_from_file(path: &Path, notebook_name: &str) -> Result<Note> {
-    let id = note_id_from_path(path);
     let file_content =
         read_note_file(path).with_context(|| format!("Could not read file: {path:?}"))?;
+    parse_note_text(path, notebook_name, &file_content)
+}
+
+pub fn parse_note_text(path: &Path, notebook_name: &str, file_content: &str) -> Result<Note> {
+    let id = note_id_from_path(path);
 
     let (frontmatter, body_prefix, content_str) =
-        if let Some((frontmatter_str, body_start)) = split_frontmatter(&file_content) {
+        if let Some((frontmatter_str, body_start)) = split_frontmatter(file_content) {
             let fm: Frontmatter = toml::from_str(frontmatter_str)
                 .with_context(|| format!("Failed to parse TOML frontmatter in {path:?}"))?;
             {
-                let content_start = skip_blank_lines(&file_content, body_start);
+                let content_start = skip_blank_lines(file_content, body_start);
                 (
                     fm,
                     file_content[body_start..content_start].to_string(),
@@ -533,7 +537,7 @@ pub fn parse_note_from_file(path: &Path, notebook_name: &str) -> Result<Note> {
             (
                 Frontmatter::default(),
                 "\n".to_string(),
-                file_content.clone(),
+                file_content.to_string(),
             )
         };
 
