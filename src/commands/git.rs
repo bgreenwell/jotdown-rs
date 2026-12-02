@@ -294,51 +294,54 @@ pub fn command_sync() -> Result<()> {
         run_git(&root_dir, &args)?;
     }
 
-    let commit_message = format!("jd sync: {}", Local::now().to_rfc2822());
-    // Use the user's own git identity (global/local config, signing keys,
-    // hooks) by default. Only fall back to a synthetic jd identity if the
-    // user truly has none configured anywhere — retrying is simpler and more
-    // correct than trying to replicate git's own config-resolution rules.
-    let mut commit_output = Command::new("git")
+    let staged = Command::new("git")
         .current_dir(&root_dir)
-        .args(["commit", "-m", &commit_message])
-        .output()
+        .args(["diff", "--cached", "--quiet", "--exit-code"])
+        .status()
         .map_err(git_not_found)?;
+    match staged.code() {
+        Some(0) => println!("No new changes to commit; checking push..."),
+        Some(1) => {
+            let commit_message = format!("jd sync: {}", Local::now().to_rfc2822());
+            // Use the user's own git identity (global/local config, signing keys,
+            // hooks) by default. Only fall back to a synthetic jd identity if the
+            // user truly has none configured anywhere — retrying is simpler and more
+            // correct than trying to replicate git's own config-resolution rules.
+            let mut commit_output = Command::new("git")
+                .current_dir(&root_dir)
+                .args(["commit", "-m", &commit_message])
+                .output()
+                .map_err(git_not_found)?;
 
-    if !commit_output.status.success()
-        && String::from_utf8_lossy(&commit_output.stderr).contains("Please tell me who you are")
-    {
-        commit_output = Command::new("git")
-            .current_dir(&root_dir)
-            .args([
-                "-c",
-                "user.name=jd",
-                "-c",
-                "user.email=jd@localhost",
-                "commit",
-                "-m",
-                &commit_message,
-            ])
-            .output()
-            .map_err(git_not_found)?;
-    }
+            if !commit_output.status.success()
+                && String::from_utf8_lossy(&commit_output.stderr)
+                    .contains("Please tell me who you are")
+            {
+                commit_output = Command::new("git")
+                    .current_dir(&root_dir)
+                    .args([
+                        "-c",
+                        "user.name=jd",
+                        "-c",
+                        "user.email=jd@localhost",
+                        "commit",
+                        "-m",
+                        &commit_message,
+                    ])
+                    .output()
+                    .map_err(git_not_found)?;
+            }
 
-    if commit_output.status.success() {
-        println!("Committed changes with message: '{commit_message}'");
-    } else {
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&commit_output.stdout),
-            String::from_utf8_lossy(&commit_output.stderr)
-        );
-        if combined.contains("nothing to commit") {
-            println!("Nothing to sync — already up to date.");
-            return Ok(());
+            if commit_output.status.success() {
+                println!("Committed changes with message: '{commit_message}'");
+            } else {
+                bail!(
+                    "git commit failed: {}",
+                    String::from_utf8_lossy(&commit_output.stderr).trim()
+                );
+            }
         }
-        bail!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&commit_output.stderr).trim()
-        );
+        _ => bail!("Could not inspect staged changes"),
     }
 
     let branch_output = Command::new("git")

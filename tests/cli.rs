@@ -3224,3 +3224,63 @@ mod history_regressions {
         Ok(())
     }
 }
+
+#[test]
+fn sync_retries_failed_push_without_new_changes() -> TestResult {
+    let (temp, _) = setup();
+    let root = temp.path().join("journal");
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["init", "--git"])
+        .assert()
+        .success();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (key, value) in [
+        ("user.name", "Audit"),
+        ("user.email", "audit@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(git(&["config", key, value]).status.success());
+    }
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .arg("pending push")
+        .assert()
+        .success();
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .arg("sync")
+        .assert()
+        .failure();
+    let commit = git(&["rev-parse", "HEAD"]).stdout;
+    let remote = temp.path().join("remote.git");
+    assert!(std::process::Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .output()?
+        .status
+        .success());
+    assert!(git(&["remote", "add", "origin", remote.to_str().unwrap()])
+        .status
+        .success());
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .arg("sync")
+        .assert()
+        .success();
+    assert_eq!(git(&["rev-parse", "HEAD"]).stdout, commit);
+    let remote_refs = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&remote)
+        .arg("show-ref")
+        .output()?;
+    assert!(remote_refs.status.success());
+    assert!(String::from_utf8(remote_refs.stdout)?.contains(String::from_utf8(commit)?.trim()));
+    Ok(())
+}

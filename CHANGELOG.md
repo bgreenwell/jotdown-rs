@@ -9,6 +9,7 @@ All notable changes to this project are documented in this file. The format is b
 - `jd notebook use <name> --shell <bash|zsh|fish|powershell>` emits shell-appropriate syntax for switching notebooks; previously only bash/zsh syntax was ever printed, silently producing invalid output in fish and PowerShell despite Windows being a supported platform.
 
 ### Fixed
+- Sync retries pending pushes even when there are no new changes to commit, and reports push failures accurately.
 - Shell history is private and journal-specific. Encrypted sessions retain history only in memory, including when encryption is enabled mid-session.
 - Editor working copies are unique, private, and outside the journal. Sync excludes temporary files and history, including already-tracked copies.
 - Concurrent captures and note updates now retain every successful write. Note replacement is atomic, and editing detects intervening changes instead of overwriting them.
