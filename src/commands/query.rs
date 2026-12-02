@@ -383,3 +383,15 @@ pub fn command_delete(note_path: PathBuf, force: bool) -> Result<()> {
     println!("Successfully deleted '{filename}'.");
     Ok(())
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::note_date_from_id;
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn arbitrary_ids_never_panic(id in any::<String>()) {
+            let _ = note_date_from_id(&id);
+        }
+    }
+}

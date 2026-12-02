@@ -45,6 +45,7 @@ skim = "0.10.4"
 assert_cmd = "2.0"
 chrono = "0.4"
 predicates = "3.1"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3

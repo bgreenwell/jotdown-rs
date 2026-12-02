@@ -109,12 +109,15 @@ impl Note {
     /// encrypting on write if encryption is enabled. Used after any
     /// in-memory edit to `frontmatter` or `content`.
     pub fn save(&self) -> Result<()> {
+        write_note_file(&self.path, &self.serialize()?)
+    }
+
+    fn serialize(&self) -> Result<String> {
         let frontmatter_str = toml::to_string(&self.frontmatter)?;
-        let content = format!(
+        Ok(format!(
             "{FRONTMATTER_FENCE}\n{frontmatter_str}{FRONTMATTER_FENCE}\n{}{}",
             self.body_prefix, self.content
-        );
-        write_note_file(&self.path, &content)
+        ))
     }
 }
 
@@ -762,5 +765,36 @@ mod tests {
         assert_eq!(get_ordinal_suffix(22), "nd");
         assert_eq!(get_ordinal_suffix(23), "rd");
         assert_eq!(get_ordinal_suffix(101), "st");
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn arbitrary_filenames_never_panic(name in any::<String>()) {
+            let _ = note_sort_key(Path::new(&name));
+        }
+
+        #[test]
+        fn frontmatter_edits_preserve_any_body(body in any::<String>(), legacy in any::<bool>()) {
+            let fence = if legacy { "---" } else { "+++" };
+            let original = format!("{fence}\ntags = [\"tag\"]\n{fence}\n{body}");
+            let mut note = parse_note_text(Path::new("note.md"), "default", &original).unwrap();
+            note.frontmatter.pinned = true;
+            let rendered = note.serialize().unwrap();
+            let (_, offset) = split_frontmatter(&rendered).unwrap();
+            prop_assert_eq!(&rendered[offset..], body);
+        }
+
+        #[test]
+        fn collision_suffixes_sort_after_the_base(n in 1u32..=u32::MAX) {
+            let base = note_sort_key(Path::new("2026-12-02-120000.md"));
+            let suffixed = note_sort_key(Path::new(&format!("2026-12-02-120000-{n}.md")));
+            prop_assert!(base < suffixed);
+        }
     }
 }

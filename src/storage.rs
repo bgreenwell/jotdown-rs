@@ -35,16 +35,23 @@ pub fn private_temp_dir(parent: &Path, prefix: &str) -> Result<TempDir> {
     Ok(dir)
 }
 
-fn prepared_file(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+fn prepared_file_with(
+    path: &Path,
+    fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> Result<NamedTempFile> {
     let parent = path
         .parent()
         .context("Destination has no parent directory")?;
     let mut file = tempfile::Builder::new()
         .prefix(".jd-write-")
         .tempfile_in(parent)?;
-    file.write_all(bytes)?;
+    fill(file.as_file_mut())?;
     file.as_file().sync_all()?;
     Ok(file)
+}
+
+fn prepared_file(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+    prepared_file_with(path, |file| file.write_all(bytes))
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
@@ -60,7 +67,14 @@ fn sync_parent(path: &Path) -> Result<()> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    prepared_file(path, bytes)?
+    atomic_write_with(path, |file| file.write_all(bytes))
+}
+
+fn atomic_write_with(
+    path: &Path,
+    fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> Result<()> {
+    prepared_file_with(path, fill)?
         .persist(path)
         .map_err(|e| e.error)
         .with_context(|| format!("Could not replace {}", path.display()))?;
@@ -107,4 +121,34 @@ pub fn publish_directory(staging: &Path, destination: &Path) -> Result<()> {
     }
     fs::rename(staging, destination)?;
     sync_parent(destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_keeps_original_and_cleans_staging_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("note.md");
+        fs::write(&path, "original")?;
+        let result = atomic_write_with(&path, |file| {
+            file.write_all(b"partial replacement")?;
+            Err(io::Error::other("simulated disk write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path)?, "original");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_creation_preserves_existing_content() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("note.md");
+        assert!(create_note(&path, b"first")?);
+        assert!(!create_note(&path, b"second")?);
+        assert_eq!(fs::read(&path)?, b"first");
+        Ok(())
+    }
 }
