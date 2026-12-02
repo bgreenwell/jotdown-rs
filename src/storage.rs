@@ -96,3 +96,15 @@ pub fn private_editor_dir() -> Result<TempDir> {
     }
     anyhow::bail!("No private temporary location outside the journal is available")
 }
+
+/// Both paths are on the journal filesystem and the caller holds its lock.
+pub fn publish_directory(staging: &Path, destination: &Path) -> Result<()> {
+    if fs::symlink_metadata(destination).is_ok() {
+        anyhow::bail!(
+            "Import destination already exists: {}",
+            destination.display()
+        );
+    }
+    fs::rename(staging, destination)?;
+    sync_parent(destination)
+}

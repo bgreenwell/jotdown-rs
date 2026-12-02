@@ -3364,3 +3364,75 @@ fn unicode_names_and_large_suffixes_remain_usable() -> TestResult {
     }
     Ok(())
 }
+
+mod transactional_import_regressions {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn zip_import_rejects_collisions_and_rolls_back_bad_content() -> TestResult {
+        for entries in [
+            vec![
+                ("a/note.md", b"first".as_slice()),
+                ("b/note.md", b"second".as_slice()),
+            ],
+            vec![("note.md", b"first".as_slice()), ("bad.md", &[0xff])],
+            vec![("../escape.md", b"bad".as_slice())],
+        ] {
+            let (temp, root) = setup();
+            let archive = temp.path().join("imported.zip");
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
+            for (name, bytes) in entries {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+                zip.write_all(bytes)?;
+            }
+            zip.finish()?;
+            Command::cargo_bin("jd")?
+                .env("JD_DIR", &root)
+                .arg("import")
+                .arg(&archive)
+                .assert()
+                .failure();
+            assert!(!root.join("notebooks/imported").exists());
+            assert!(!fs::read_dir(&root)?.any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".jd-import-")));
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
+            zip.start_file("nested/good.md", zip::write::SimpleFileOptions::default())?;
+            zip.write_all(b"repaired")?;
+            zip.finish()?;
+            Command::cargo_bin("jd")?
+                .env("JD_DIR", &root)
+                .arg("import")
+                .arg(&archive)
+                .assert()
+                .success();
+            assert_eq!(
+                fs::read_to_string(root.join("notebooks/imported/good.md"))?,
+                "repaired"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_import_rejects_duplicates_without_publishing() -> TestResult {
+        let (temp, root) = setup();
+        let file = temp.path().join("input.json");
+        fs::write(
+            &file,
+            r#"{"notebook_name":"imported","jots":[{"filename":"a.md","content":"first"},{"filename":"a.md","content":"second"}]}"#,
+        )?;
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("import")
+            .arg(file)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Duplicate destination"));
+        assert!(!root.join("notebooks/imported").exists());
+        Ok(())
+    }
+}
