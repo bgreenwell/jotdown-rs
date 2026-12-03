@@ -128,7 +128,7 @@ struct Config {
 }
 
 /// Honors the `$JD_DIR` environment variable if set, otherwise uses the platform-specific
-/// user config directory. It also triggers the one-time migration for legacy installations.
+/// user config directory, without creating or migrating anything.
 pub fn resolve_jd_dir_root() -> Result<PathBuf> {
     let path = match env::var("JD_DIR") {
         Ok(val) => PathBuf::from(val),
