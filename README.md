@@ -508,6 +508,8 @@ Enable encryption for subsequent note writes:
 jd init --encrypt
 ```
 
+jd retains the classic X25519 age key format for compatibility with existing journals; it does not generate post-quantum identities.
+
 The age identity (private key) is stored in `$JD_DIR/identity.txt`, with owner-only permissions on Unix. The public recipient is stored in `config.toml`. Back up the identity separately before relying on encrypted notes. Anyone who obtains both your notes and this identity can decrypt them; automatic decryption does not protect against access to your local account.
 
 Enabling encryption does **not** retroactively encrypt existing notes or remove plaintext from Git history, backups, terminal scrollback, or your command-line shell's own history. Existing notes become encrypted when jd rewrites them. Run `jd doctor` to find remaining plaintext notes and configuration problems. ZIP and JSON exports are always plaintext, even from encrypted journals.
@@ -562,6 +564,8 @@ Place Markdown files in the `templates/` subdirectory of your `jd` root. Use var
 ## Contributing
 
 Open an issue or submit a pull request on GitHub.
+
+Validate changes with `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. CI also checks Rust 1.88 compatibility and runs `cargo audit` against current RustSec advisories on pull requests and weekly. Advisory warnings remain visible; there is no blanket ignore list.
 
 ## License
 
