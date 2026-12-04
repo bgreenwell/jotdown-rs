@@ -5,10 +5,19 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- `jd doctor` inspects journal integrity, encryption configuration, leftover plaintext, and locally known unpushed commits without changing files. JSON output is available with `--format json`.
 - `jd done` marks the first incomplete task in a jot as done (`- [ ]` → `- [x]`), so completing a task no longer requires opening an editor by hand.
 - `jd notebook use <name> --shell <bash|zsh|fish|powershell>` emits shell-appropriate syntax for switching notebooks; previously only bash/zsh syntax was ever printed, silently producing invalid output in fish and PowerShell despite Windows being a supported platform.
 
 ### Fixed
+- Updated encryption, archive, and transitive dependencies to address known security vulnerabilities, while retaining support for existing encrypted notes.
+- Imports reject duplicate filenames and unsafe archive paths. Failed imports leave no partial notebook and can be retried after correcting the input.
+- Unicode note names and large collision suffixes no longer panic during sorting or date filtering.
+- Metadata edits preserve body indentation, blank lines, trailing whitespace, and line endings. Frontmatter fences must occupy complete lines.
+- Sync retries pending pushes even when there are no new changes to commit, and reports push failures accurately.
+- Shell history is private and journal-specific. Encrypted sessions retain history only in memory, including when encryption is enabled mid-session.
+- Editor working copies are unique, private, and outside the journal. Sync excludes temporary files and history, including already-tracked copies.
+- Concurrent captures and note updates now retain every successful write. Note replacement is atomic, and editing detects intervening changes instead of overwriting them.
 - `jd new` and `jd edit` now decrypt notes to a private temp file for editing and re-encrypt afterward; previously the editor was shown raw ciphertext and saved notes were silently left unencrypted.
 - The encryption identity file is now created readable only by the owner (0600) instead of world-readable.
 - `jd sync` never stages `identity.txt` or `config.toml`, even when the git repository was created by hand without a `.gitignore`.
@@ -26,6 +35,7 @@ All notable changes to this project are documented in this file. The format is b
 - The one-time legacy-notebook migration notice now prints to stderr instead of stdout, so it can't corrupt `--format json` output.
 
 ### Changed
+- The supported minimum Rust version is now explicitly 1.88 and is checked in CI.
 - Note frontmatter is now delimited with `+++` instead of `---`. `---` universally signals YAML frontmatter to other tools (Obsidian, Jekyll, Hugo, pandoc), which would try — and fail — to parse jd's TOML frontmatter; `+++` is the established convention for TOML frontmatter. Notes written by earlier jd versions with `---` keep working indefinitely — jd reads both delimiters — and are transparently migrated to `+++` the next time jd rewrites them (`tag`, `pin`, `property`, `rename`, `prepend`, etc.). No action needed; new notes just use `+++` going forward.
 - `--format` is now a validated enum (`human`/`json`/`csv`) instead of a free string; an unrecognized value is now a clap error instead of silently falling back to human-readable output.
 - Internal refactor: the repeated ID/`--last` clap argument blocks are now shared structs (`PositionalTarget`, `IdFlagTarget`, `IdPrefixFlagTarget`); the note-save-to-disk pattern is now `Note::save()`; the four hand-rolled confirmation prompts share a `confirm()` helper; `commands.rs` is now a `commands/` module split by feature area. No user-facing behavior change.

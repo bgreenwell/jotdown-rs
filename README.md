@@ -5,7 +5,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/bgreenwell/jotdown-rs/ci.yml?style=for-the-badge)](https://github.com/bgreenwell/jotdown-rs/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/jotdown-rs.svg?style=for-the-badge)](https://crates.io/crates/jotdown-rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
 [![Easy Install](https://img.shields.io/badge/Easy%20Install-Homebrew%20%7C%20Scoop-FBB040?style=for-the-badge)](#installation)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-blue?style=for-the-badge)](https://github.com/bgreenwell/jotdown-rs/releases/latest)
 
@@ -212,6 +212,8 @@ jd(project-icarus)>
 
 **3. Autocompletion and history:**
 Press `Tab` to autocomplete commands or notebook names. Use the up and down arrow keys to navigate command history.
+
+Unencrypted journals save private history in `$JD_DIR/history.txt`. Encrypted sessions keep history in memory only. Enabling encryption during a session clears previously loaded history and disables saving for the rest of that session, even if you later decrypt the journal. Older shared history files are left untouched and are no longer loaded automatically; review them separately if they may contain sensitive text.
 
 ### Working with notebooks
 
@@ -490,7 +492,9 @@ Navigate to the `jd` root directory (see `jd info --paths`) and add a remote.
 ```
 
 **3. Synchronize changes:**
-`jd sync` stages, commits, and pushes changes from all notebooks.
+`jd sync` stages, commits, and pushes changes from all notebooks. It also retries a pending push when there is nothing new to commit. It does not pull or merge remote changes; a rejected push is reported as a failure.
+
+Keys, encryption configuration, shell history, and jd temporary files are excluded. Previously tracked copies of those files are removed from the index without deleting the local files. Existing Git history is not rewritten.
 
 ```sh
 ❯ jd sync
@@ -498,18 +502,48 @@ Navigate to the `jd` root directory (see `jd info --paths`) and add a remote.
 
 ### Encryption (optional)
 
-**1. Enable encryption:**
-Notes are encrypted on-disk using the `age` format.
+Enable encryption for subsequent note writes:
 
 ```sh
-❯ jd init --encrypt
+jd init --encrypt
 ```
 
-**2. Decrypt all notes:**
+jd retains the classic X25519 age key format for compatibility with existing journals; it does not generate post-quantum identities.
+
+The age identity (private key) is stored in `$JD_DIR/identity.txt`, with owner-only permissions on Unix. The public recipient is stored in `config.toml`. Back up the identity separately before relying on encrypted notes. Anyone who obtains both your notes and this identity can decrypt them; automatic decryption does not protect against access to your local account.
+
+Enabling encryption does **not** retroactively encrypt existing notes or remove plaintext from Git history, backups, terminal scrollback, or your command-line shell's own history. Existing notes become encrypted when jd rewrites them. Run `jd doctor` to find remaining plaintext notes and configuration problems. ZIP and JSON exports are always plaintext, even from encrypted journals.
+
+Editing uses a unique private working directory outside the journal. The editor sees plaintext; after it exits successfully, jd checks that the original note has not changed and atomically saves the result. Normal completion removes the working copy. If saving fails or another process changed the note, jd leaves the original intact and prints the private recovery path. Review and merge that recovered content, then remove the recovery directory when finished. A process crash or editor-created backup can also leave plaintext behind; editor backup and recovery settings remain the editor's responsibility.
+
+To decrypt all current notes and disable encryption:
 
 ```sh
-❯ jd decrypt
+jd decrypt
 ```
+
+This removes the journal's identity and configuration after decryption. Keep a separate key backup if encrypted versions remain in Git history or other backups.
+
+### Checking journal health
+
+```sh
+jd doctor
+jd doctor --format json
+```
+
+Doctor checks all notebooks without creating directories, migrating notes, or repairing data. It reports malformed notes, encryption configuration mismatches, unreadable ciphertext, plaintext notes in encrypted journals, old plaintext files in `$JD_DIR/tmp`, plaintext journal history, and sensitive files still tracked by Git. It does not print note bodies or private keys.
+
+Git diagnostics use local upstream tracking references, falling back to `origin/<current-branch>`. Doctor does not fetch; remote state may have changed since the last fetch or push. It reports when remote state cannot be determined locally.
+
+Exit codes are **0** for a healthy journal, **1** for detected problems, and **2** when an inspection fails. JSON includes `notes_checked`, `remote_state`, and `findings`; each finding has a `code`, `severity`, `path`, and `message`.
+
+If plaintext was previously committed, excluding or deleting the current file does not erase the old commit. Back up the journal, review affected history and remote copies, and coordinate any history rewrite with everyone using the repository. Doctor and sync never rewrite history automatically.
+
+### Concurrent writes and imports
+
+jd coordinates its processes with a journal lock and saves notes through atomic file replacement. Concurrent captures receive distinct filenames, and read-modify-write commands such as `daily` and `append` retain concurrent updates. External programs do not participate in this lock; editor sessions additionally detect conflicts before saving.
+
+Imports validate names and duplicate destinations before publishing a completed notebook. ZIP subdirectories are flattened only when the resulting filenames are unique; unsafe paths and duplicates are rejected. A failed import leaves no partially imported notebook, so you can correct the input and retry.
 
 ## Configuration
 
@@ -530,6 +564,8 @@ Place Markdown files in the `templates/` subdirectory of your `jd` root. Use var
 ## Contributing
 
 Open an issue or submit a pull request on GitHub.
+
+Validate changes with `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. CI also checks Rust 1.88 compatibility and runs `cargo audit` against current RustSec advisories on pull requests and weekly. Advisory warnings remain visible; there is no blanket ignore list.
 
 ## License
 

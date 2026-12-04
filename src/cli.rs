@@ -91,8 +91,19 @@ pub struct IdPrefixFlagTarget {
     pub last: Option<usize>,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoctorFormat {
+    Human,
+    Json,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Inspect all notebooks for integrity, privacy, and sync problems without changing files.
+    Doctor {
+        #[arg(long, value_enum, default_value_t = DoctorFormat::Human)]
+        format: DoctorFormat,
+    },
     /// Create a new jot using an editor, optionally with a template.
     New {
         /// The name of the template to use from the templates directory.

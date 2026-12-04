@@ -45,7 +45,15 @@ fn ensure_gitignore(root_dir: &Path) -> Result<bool> {
     };
 
     let mut updated = existing.clone();
-    for entry in ["identity.txt", "config.toml"] {
+    for entry in [
+        "identity.txt",
+        "config.toml",
+        "/tmp/",
+        "/history.txt",
+        "/.jd.lock",
+        "/.jd-import-*/",
+        "**/.jd-write-*",
+    ] {
         if !existing.lines().any(|line| line.trim() == entry) {
             if !updated.is_empty() && !updated.ends_with('\n') {
                 updated.push('\n');
@@ -118,6 +126,8 @@ pub fn command_init(git: bool, encrypt: bool) -> Result<()> {
     }
 
     if encrypt {
+        // Keep the existing age1 identity format until key migration is designed.
+        #[allow(deprecated)]
         let identity = x25519::Identity::generate();
         let recipient = identity.to_public();
         let identity_path = root_dir.join("identity.txt");
@@ -135,7 +145,7 @@ pub fn command_init(git: bool, encrypt: bool) -> Result<()> {
 
             let config_path = root_dir.join("config.toml");
             let config_str = format!("recipient = \"{recipient}\"");
-            fs::write(config_path, config_str)?;
+            helpers::write_private_file(&config_path, config_str.as_bytes())?;
             println!("Saved public key to config.toml.");
             println!("\nYour public key (recipient) is: {recipient}");
 
@@ -196,14 +206,12 @@ pub fn command_decrypt(force: bool) -> Result<()> {
                     }
 
                     let decryptor = Decryptor::new(&file_bytes as &[u8])?;
-                    if let Decryptor::Recipients(reader) = decryptor {
-                        let mut decrypted_bytes = vec![];
-                        reader
-                            .decrypt(identities.iter().map(|i| i.as_ref()))?
-                            .read_to_end(&mut decrypted_bytes)?;
-                        fs::write(&path, decrypted_bytes)?;
-                        println!("  - Decrypted {:?}", path.file_name().unwrap());
-                    }
+                    let mut decrypted_bytes = vec![];
+                    decryptor
+                        .decrypt(identities.iter().map(|i| i.as_ref()))?
+                        .read_to_end(&mut decrypted_bytes)?;
+                    crate::storage::atomic_write(&path, &decrypted_bytes)?;
+                    println!("  - Decrypted {:?}", path.file_name().unwrap());
                 }
             }
         }
@@ -231,68 +239,109 @@ pub fn command_sync() -> Result<()> {
         );
     }
 
+    ensure_gitignore(&root_dir)?;
     println!("Staging all changes...");
-    run_git(&root_dir, &["add", "."])?;
-
-    // Never sync the private key or config, even when .gitignore is missing
-    // (e.g. the repo was created by hand rather than `jd init --git`).
-    run_git(
-        &root_dir,
-        &[
-            "rm",
-            "--cached",
-            "--ignore-unmatch",
-            "--quiet",
-            "identity.txt",
-            "config.toml",
-        ],
-    )?;
-
-    let commit_message = format!("jd sync: {}", Local::now().to_rfc2822());
-    // Use the user's own git identity (global/local config, signing keys,
-    // hooks) by default. Only fall back to a synthetic jd identity if the
-    // user truly has none configured anywhere — retrying is simpler and more
-    // correct than trying to replicate git's own config-resolution rules.
-    let mut commit_output = Command::new("git")
+    let candidates = Command::new("git")
         .current_dir(&root_dir)
-        .args(["commit", "-m", &commit_message])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
         .map_err(git_not_found)?;
-
-    if !commit_output.status.success()
-        && String::from_utf8_lossy(&commit_output.stderr).contains("Please tell me who you are")
-    {
-        commit_output = Command::new("git")
-            .current_dir(&root_dir)
-            .args([
-                "-c",
-                "user.name=jd",
-                "-c",
-                "user.email=jd@localhost",
-                "commit",
-                "-m",
-                &commit_message,
-            ])
-            .output()
-            .map_err(git_not_found)?;
+    if !candidates.status.success() {
+        bail!("Could not enumerate files to stage");
+    }
+    let candidates = String::from_utf8(candidates.stdout)?;
+    let public: Vec<&str> = candidates
+        .split('\0')
+        .filter(|p| !p.is_empty() && !is_private_git_path(p))
+        .collect();
+    for chunk in public.chunks(128) {
+        let mut args = vec!["--literal-pathspecs", "add", "-A", "--"];
+        args.extend_from_slice(chunk);
+        run_git(&root_dir, &args)?;
     }
 
-    if commit_output.status.success() {
-        println!("Committed changes with message: '{commit_message}'");
-    } else {
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&commit_output.stdout),
-            String::from_utf8_lossy(&commit_output.stderr)
-        );
-        if combined.contains("nothing to commit") {
-            println!("Nothing to sync — already up to date.");
-            return Ok(());
+    // Ignore rules do not protect already-tracked paths. Remove sensitive
+    // entries from the index while preserving the files on disk.
+    let tracked = Command::new("git")
+        .current_dir(&root_dir)
+        .args(["ls-files", "-z"])
+        .output()
+        .map_err(git_not_found)?;
+    if !tracked.status.success() {
+        bail!("Could not inspect tracked files");
+    }
+    let tracked = String::from_utf8(tracked.stdout)?;
+    let private: Vec<&str> = tracked
+        .split('\0')
+        .filter(|p| is_private_git_path(p))
+        .collect();
+    if !private.is_empty() {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--force",
+            "--quiet",
+            "--",
+        ];
+        args.extend(private);
+        run_git(&root_dir, &args)?;
+    }
+
+    let staged = Command::new("git")
+        .current_dir(&root_dir)
+        .args(["diff", "--cached", "--quiet", "--exit-code"])
+        .status()
+        .map_err(git_not_found)?;
+    match staged.code() {
+        Some(0) => println!("No new changes to commit; checking push..."),
+        Some(1) => {
+            let commit_message = format!("jd sync: {}", Local::now().to_rfc2822());
+            // Use the user's own git identity (global/local config, signing keys,
+            // hooks) by default. Only fall back to a synthetic jd identity if the
+            // user truly has none configured anywhere — retrying is simpler and more
+            // correct than trying to replicate git's own config-resolution rules.
+            let mut commit_output = Command::new("git")
+                .current_dir(&root_dir)
+                .args(["commit", "-m", &commit_message])
+                .output()
+                .map_err(git_not_found)?;
+
+            if !commit_output.status.success()
+                && String::from_utf8_lossy(&commit_output.stderr)
+                    .contains("Please tell me who you are")
+            {
+                commit_output = Command::new("git")
+                    .current_dir(&root_dir)
+                    .args([
+                        "-c",
+                        "user.name=jd",
+                        "-c",
+                        "user.email=jd@localhost",
+                        "commit",
+                        "-m",
+                        &commit_message,
+                    ])
+                    .output()
+                    .map_err(git_not_found)?;
+            }
+
+            if commit_output.status.success() {
+                println!("Committed changes with message: '{commit_message}'");
+            } else {
+                bail!(
+                    "git commit failed: {}",
+                    String::from_utf8_lossy(&commit_output.stderr).trim()
+                );
+            }
         }
-        bail!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&commit_output.stderr).trim()
-        );
+        _ => bail!("Could not inspect staged changes"),
     }
 
     let branch_output = Command::new("git")
@@ -316,4 +365,13 @@ pub fn command_sync() -> Result<()> {
 
     println!("Sync complete.");
     Ok(())
+}
+
+pub(crate) fn is_private_git_path(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or("");
+    matches!(
+        first,
+        "identity.txt" | "config.toml" | "history.txt" | ".jd.lock" | "tmp"
+    ) || first.starts_with(".jd-import-")
+        || path.split('/').any(|part| part.starts_with(".jd-write-"))
 }

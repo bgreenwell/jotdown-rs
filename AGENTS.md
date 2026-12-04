@@ -24,7 +24,7 @@ A minimalist command-line jotting utility written in Rust, designed for fast cap
 ## Building and running
 
 ### Prerequisites
-- Rust 1.70+
+- Rust 1.88+
 - Cargo
 
 ### Commands

@@ -3,10 +3,12 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use age::{
-    x25519::{Identity, Recipient},
-    Encryptor,
-};
+use age::{x25519::Identity, Encryptor};
+
+// Preserve jd's existing age1 key/config format. A switch to PQ recipients
+// requires a separate compatibility and key-migration design.
+#[allow(deprecated)]
+pub type LegacyRecipient = age::x25519::Recipient;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use which::which;
@@ -53,31 +55,43 @@ pub const FRONTMATTER_FENCE: &str = "+++";
 /// transparently migrates to `+++`.
 const LEGACY_FRONTMATTER_FENCE: &str = "---";
 
-/// If `content` opens with a recognized frontmatter fence, returns
-/// `(frontmatter_str, byte offset where the body begins)`. The offset skips
-/// the closing fence, its newline, and any following blank lines. Returns
-/// `None` if there's no frontmatter block (or no matching closing fence).
+/// Match complete fence lines and return the exact suffix after the closing
+/// line. Blank lines and Markdown indentation belong to the body, not TOML.
 fn split_frontmatter(content: &str) -> Option<(&str, usize)> {
-    for fence in [FRONTMATTER_FENCE, LEGACY_FRONTMATTER_FENCE] {
-        if let Some(after_open) = content.strip_prefix(fence) {
-            if let Some(rel) = after_open.find(&format!("\n{fence}")) {
-                let frontmatter_str = &after_open[..rel];
-                let mut body_start = fence.len() + rel + fence.len() + 1;
-                while content[body_start..].starts_with('\n') {
-                    body_start += 1;
-                }
-                return Some((frontmatter_str, body_start));
-            }
+    let mut lines = content.split_inclusive('\n');
+    let opening = lines.next()?;
+    let fence = opening.trim_end_matches(['\r', '\n']);
+    if ![FRONTMATTER_FENCE, LEGACY_FRONTMATTER_FENCE].contains(&fence) {
+        return None;
+    }
+    let start = opening.len();
+    let mut offset = start;
+    for line in lines {
+        if line.trim_end_matches(['\r', '\n']) == fence {
+            return Some((&content[start..offset], offset + line.len()));
         }
+        offset += line.len();
     }
     None
+}
+
+fn skip_blank_lines(content: &str, mut offset: usize) -> usize {
+    loop {
+        if content[offset..].starts_with("\r\n") {
+            offset += 2;
+        } else if content[offset..].starts_with('\n') {
+            offset += 1;
+        } else {
+            return offset;
+        }
+    }
 }
 
 /// Byte offset in `content` where the body begins, past a recognized
 /// frontmatter fence (`+++`, or the legacy `---`) — or `None` if `content`
 /// has no frontmatter block at all.
 pub fn frontmatter_body_offset(content: &str) -> Option<usize> {
-    split_frontmatter(content).map(|(_, offset)| offset)
+    split_frontmatter(content).map(|(_, offset)| skip_blank_lines(content, offset))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -88,6 +102,8 @@ pub struct Note {
     pub frontmatter: Frontmatter,
     pub content: String,
     pub tasks: Vec<Task>,
+    #[serde(skip)]
+    body_prefix: String,
 }
 
 impl Note {
@@ -95,12 +111,15 @@ impl Note {
     /// encrypting on write if encryption is enabled. Used after any
     /// in-memory edit to `frontmatter` or `content`.
     pub fn save(&self) -> Result<()> {
+        write_note_file(&self.path, &self.serialize()?)
+    }
+
+    fn serialize(&self) -> Result<String> {
         let frontmatter_str = toml::to_string(&self.frontmatter)?;
-        let content = format!(
-            "{FRONTMATTER_FENCE}\n{frontmatter_str}{FRONTMATTER_FENCE}\n\n{}",
-            self.content
-        );
-        write_note_file(&self.path, &content)
+        Ok(format!(
+            "{FRONTMATTER_FENCE}\n{frontmatter_str}{FRONTMATTER_FENCE}\n{}{}",
+            self.body_prefix, self.content
+        ))
     }
 }
 
@@ -111,23 +130,26 @@ struct Config {
 }
 
 /// Honors the `$JD_DIR` environment variable if set, otherwise uses the platform-specific
-/// user config directory. It also triggers the one-time migration for legacy installations.
-pub fn get_jd_dir_root() -> Result<PathBuf> {
+/// user config directory, without creating or migrating anything.
+pub fn resolve_jd_dir_root() -> Result<PathBuf> {
     let path = match env::var("JD_DIR") {
         Ok(val) => PathBuf::from(val),
         Err(_) => dirs::config_dir()
             .with_context(|| "Could not find a valid config directory.")?
             .join("jd"),
     };
-    if !path.exists() {
-        fs::create_dir_all(&path)?;
-    }
-
-    // Call the migration check every time the root is requested.
-    // This function is cheap and will only perform the migration once.
-    handle_legacy_migration(&path)?;
-
     Ok(path)
+}
+
+pub fn get_jd_dir_root() -> Result<PathBuf> {
+    let path = resolve_jd_dir_root()?;
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+/// Called once at startup while holding the journal lock.
+pub fn initialize_journal() -> Result<()> {
+    handle_legacy_migration(&get_jd_dir_root()?)
 }
 
 /// Handles the one-time migration from the old `entries` directory structure.
@@ -317,46 +339,18 @@ pub fn encryption_recipient() -> Result<Option<String>> {
 /// Writes `contents` to `path` readable only by the owner (0o600 on Unix).
 /// Used for the age private key and for plaintext temp files during editing.
 pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents)?;
-    }
-    #[cfg(not(unix))]
-    fs::write(path, contents)?;
-    Ok(())
+    crate::storage::atomic_write(path, contents)
 }
 
-/// Opens a note in the user's editor. When encryption is enabled, the note is
-/// decrypted to a private temporary file for editing and re-encrypted after
-/// the editor exits — the editor never sees ciphertext, and the note is never
-/// left unencrypted on disk.
+/// Edit a private working copy without holding the journal lock while the
+/// editor runs. Refuse to replace a note changed by another process.
 pub fn edit_note_file(path: &Path) -> Result<()> {
     let editor = get_editor()?;
-
-    if encryption_recipient()?.is_none() {
-        let status = std::process::Command::new(&editor).arg(path).status()?;
-        if !status.success() {
-            bail!("Editor exited with a non-zero status.");
-        }
-        return Ok(());
-    }
-
-    let tmp_dir = get_jd_dir_root()?.join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
-    let filename = path
-        .file_name()
-        .ok_or_else(|| anyhow!("Invalid note path: {path:?}"))?;
-    let tmp_path = tmp_dir.join(filename);
-    let content = read_note_file(path)?;
+    let (original, content) =
+        crate::storage::with_journal_lock(|| Ok((fs::read(path)?, read_note_file(path)?)))?;
+    let work = crate::storage::private_editor_dir()?;
+    let tmp_path = work.path().join("note.md");
     write_private_file(&tmp_path, content.as_bytes())?;
-
     let result = (|| {
         let status = std::process::Command::new(&editor)
             .arg(&tmp_path)
@@ -365,36 +359,45 @@ pub fn edit_note_file(path: &Path) -> Result<()> {
             bail!("Editor exited with a non-zero status.");
         }
         let edited = fs::read_to_string(&tmp_path)?;
-        write_note_file(path, &edited)
+        crate::storage::with_journal_lock(|| {
+            if fs::read(path).ok().as_deref() != Some(original.as_slice()) {
+                bail!("Note changed while the editor was open; original was not overwritten.");
+            }
+            write_note_file(path, &edited)
+        })
     })();
-    // Best-effort removal of the plaintext temp file, even if editing failed.
-    let _ = fs::remove_file(&tmp_path);
-    result
-}
-
-/// Writes content to a note file, encrypting it if encryption is enabled.
-pub fn write_note_file(path: &Path, content: &str) -> Result<()> {
-    let (config, _) = cached_crypto_state()?;
-
-    if let Some(recipient_str) = config.recipient {
-        let recipient: Recipient = recipient_str
-            .parse()
-            .map_err(|e| anyhow!("Failed to parse recipient from config: {}", e))?;
-        let encrypted_bytes = {
-            let encryptor = Encryptor::with_recipients(vec![Box::new(recipient)]);
-            let mut encrypted = vec![];
-            let mut writer = encryptor
-                .ok_or_else(|| anyhow!("Failed to create encryptor: recipient list was empty"))?
-                .wrap_output(&mut encrypted)?;
-            writer.write_all(content.as_bytes())?;
-            writer.finish()?;
-            encrypted
-        };
-        fs::write(path, encrypted_bytes)?;
-    } else {
-        fs::write(path, content)?;
+    if let Err(error) = result {
+        let recovery = work.keep().join("note.md");
+        return Err(error.context(format!(
+            "Unsaved edits retained privately at {}",
+            recovery.display()
+        )));
     }
     Ok(())
+}
+
+/// Encode completely before touching the destination file.
+pub fn encode_note(content: &str) -> Result<Vec<u8>> {
+    let (config, _) = cached_crypto_state()?;
+    if let Some(recipient_str) = config.recipient {
+        let recipient: LegacyRecipient = recipient_str
+            .parse()
+            .map_err(|e| anyhow!("Failed to parse recipient from config: {}", e))?;
+        let encryptor =
+            Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))?;
+        let mut encrypted = vec![];
+        let mut writer = encryptor.wrap_output(&mut encrypted)?;
+        writer.write_all(content.as_bytes())?;
+        writer.finish()?;
+        Ok(encrypted)
+    } else {
+        Ok(content.as_bytes().to_vec())
+    }
+}
+
+/// Callers hold the journal lock across the entire read/modify/write operation.
+pub fn write_note_file(path: &Path, content: &str) -> Result<()> {
+    crate::storage::atomic_write(path, &encode_note(content)?)
 }
 
 /// Reads content from a note file, decrypting it if necessary.
@@ -410,14 +413,9 @@ pub fn read_note_file(path: &Path) -> Result<String> {
             .map_err(|_| anyhow!("Failed to parse identity file."))?;
         let decryptor = age::Decryptor::new(&file_bytes as &[u8])?;
         let mut decrypted_bytes = vec![];
-        if let age::Decryptor::Recipients(reader) = decryptor {
-            let identities: Vec<Box<dyn age::Identity>> = vec![Box::new(identity)];
-            reader
-                .decrypt(identities.iter().map(|i| i.as_ref()))?
-                .read_to_end(&mut decrypted_bytes)?;
-        } else {
-            bail!("Expected recipients-based encryption");
-        }
+        decryptor
+            .decrypt(std::iter::once(&identity as &dyn age::Identity))?
+            .read_to_end(&mut decrypted_bytes)?;
         Ok(String::from_utf8(decrypted_bytes)?)
     } else {
         Ok(String::from_utf8(file_bytes)?)
@@ -427,17 +425,18 @@ pub fn read_note_file(path: &Path) -> Result<String> {
 /// Sort key that orders same-second collision files (`…-HHMMSS-1.md`) after
 /// their base file (`…-HHMMSS.md`); plain byte order compares `-` before `.`
 /// and would put the *later* note first.
-pub fn note_sort_key(path: &Path) -> (String, u32) {
+pub fn note_sort_key(path: &Path) -> (String, u64) {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     if let Some((base, suffix)) = stem.rsplit_once('-') {
         if let Ok(n) = suffix.parse::<u32>() {
-            // Only treat it as a collision suffix when the base ends in the
-            // 6-digit time component of jd's generated filenames.
-            if base.len() >= 6 && base[base.len() - 6..].chars().all(|c| c.is_ascii_digit()) {
-                return (base.to_string(), n + 1);
+            if base.len() == 17
+                && base.is_ascii()
+                && chrono::NaiveDateTime::parse_from_str(base, "%Y-%m-%d-%H%M%S").is_ok()
+            {
+                return (base.to_string(), u64::from(n) + 1);
             }
         }
     }
@@ -514,17 +513,32 @@ pub fn note_id_from_path(path: &Path) -> String {
 
 /// Parses a file into a `Note` struct, separating frontmatter from content.
 pub fn parse_note_from_file(path: &Path, notebook_name: &str) -> Result<Note> {
-    let id = note_id_from_path(path);
     let file_content =
         read_note_file(path).with_context(|| format!("Could not read file: {path:?}"))?;
+    parse_note_text(path, notebook_name, &file_content)
+}
 
-    let (frontmatter, content_str) =
-        if let Some((frontmatter_str, body_start)) = split_frontmatter(&file_content) {
+pub fn parse_note_text(path: &Path, notebook_name: &str, file_content: &str) -> Result<Note> {
+    let id = note_id_from_path(path);
+
+    let (frontmatter, body_prefix, content_str) =
+        if let Some((frontmatter_str, body_start)) = split_frontmatter(file_content) {
             let fm: Frontmatter = toml::from_str(frontmatter_str)
                 .with_context(|| format!("Failed to parse TOML frontmatter in {path:?}"))?;
-            (fm, file_content[body_start..].trim().to_string())
+            {
+                let content_start = skip_blank_lines(file_content, body_start);
+                (
+                    fm,
+                    file_content[body_start..content_start].to_string(),
+                    file_content[content_start..].to_string(),
+                )
+            }
         } else {
-            (Frontmatter::default(), file_content.clone())
+            (
+                Frontmatter::default(),
+                "\n".to_string(),
+                file_content.to_string(),
+            )
         };
 
     let mut tasks = Vec::new();
@@ -550,6 +564,7 @@ pub fn parse_note_from_file(path: &Path, notebook_name: &str) -> Result<Note> {
         frontmatter,
         content: content_str,
         tasks,
+        body_prefix,
     })
 }
 
@@ -747,5 +762,36 @@ mod tests {
         assert_eq!(get_ordinal_suffix(22), "nd");
         assert_eq!(get_ordinal_suffix(23), "rd");
         assert_eq!(get_ordinal_suffix(101), "st");
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn arbitrary_filenames_never_panic(name in any::<String>()) {
+            let _ = note_sort_key(Path::new(&name));
+        }
+
+        #[test]
+        fn frontmatter_edits_preserve_any_body(body in any::<String>(), legacy in any::<bool>()) {
+            let fence = if legacy { "---" } else { "+++" };
+            let original = format!("{fence}\ntags = [\"tag\"]\n{fence}\n{body}");
+            let mut note = parse_note_text(Path::new("note.md"), "default", &original).unwrap();
+            note.frontmatter.pinned = true;
+            let rendered = note.serialize().unwrap();
+            let (_, offset) = split_frontmatter(&rendered).unwrap();
+            prop_assert_eq!(&rendered[offset..], body);
+        }
+
+        #[test]
+        fn collision_suffixes_sort_after_the_base(n in 1u32..=u32::MAX) {
+            let base = note_sort_key(Path::new("2026-12-02-120000.md"));
+            let suffixed = note_sort_key(Path::new(&format!("2026-12-02-120000-{n}.md")));
+            prop_assert!(base < suffixed);
+        }
     }
 }
