@@ -3463,6 +3463,22 @@ mod doctor_regressions {
         Ok(result)
     }
 
+    fn assert_snapshot_unchanged(
+        before: BTreeMap<PathBuf, Vec<u8>>,
+        after: BTreeMap<PathBuf, Vec<u8>>,
+    ) {
+        let changed: std::collections::BTreeSet<_> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|path| before.get(*path) != after.get(*path))
+            .cloned()
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "doctor changed these paths: {changed:?}"
+        );
+    }
+
     #[test]
     fn doctor_does_not_initialize_or_migrate() -> TestResult {
         let (temp, _) = setup();
@@ -3483,7 +3499,7 @@ mod doctor_regressions {
             .assert()
             .code(1)
             .stdout(predicate::str::contains("legacy_layout"));
-        assert_eq!(snapshot(&legacy)?, before);
+        assert_snapshot_unchanged(before, snapshot(&legacy)?);
         assert!(!legacy.join("notebooks").exists());
         Ok(())
     }
@@ -3543,7 +3559,7 @@ mod doctor_regressions {
             assert!(codes.contains(&code), "missing {code}");
         }
         assert!(!String::from_utf8(output)?.contains("SECRET"));
-        assert_eq!(snapshot(&root)?, before);
+        assert_snapshot_unchanged(before, snapshot(&root)?);
         Ok(())
     }
 
@@ -3599,7 +3615,7 @@ mod doctor_regressions {
             .assert()
             .code(1)
             .stdout(predicate::str::contains("unpushed_commits"));
-        assert_eq!(snapshot(&root)?, before);
+        assert_snapshot_unchanged(before, snapshot(&root)?);
         Ok(())
     }
 
