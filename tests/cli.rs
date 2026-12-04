@@ -3569,7 +3569,7 @@ mod doctor_regressions {
         let root = temp.path().join("journal");
         Command::cargo_bin("jd")?
             .env("JD_DIR", &root)
-            .args(["init", "--git"])
+            .arg("init")
             .assert()
             .success();
         let git = |args: &[&str]| {
@@ -3579,7 +3579,13 @@ mod doctor_regressions {
                 .output()
                 .unwrap()
         };
+        assert!(git(&["init"]).status.success());
+        // Configure before the first commit: new Git versions can detach
+        // maintenance, which would race a filesystem snapshot independently
+        // of the doctor command under test.
         for (key, value) in [
+            ("maintenance.auto", "false"),
+            ("gc.auto", "0"),
             ("user.name", "Audit"),
             ("user.email", "audit@example.invalid"),
             ("commit.gpgsign", "false"),
