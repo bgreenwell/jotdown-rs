@@ -52,7 +52,7 @@ jobs:
 
       - name: Build with Nix
         if: matrix.os != 'windows-latest'
-        run: nix build
+        run: nix build -L
 
   msrv:
     name: Rust 1.88 compatibility
