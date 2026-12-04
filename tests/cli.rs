@@ -3645,3 +3645,84 @@ fn legacy_age_notes_remain_readable_after_crypto_upgrade() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+#[cfg(unix)]
+fn concurrent_editors_with_same_filename_keep_notebooks_separate() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command as ProcessCommand, Stdio};
+    let (temp, _) = setup();
+    let root = temp.path().join("journal");
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["init", "--encrypt"])
+        .assert()
+        .success();
+    for notebook in ["one", "two"] {
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["--notebook", notebook, "original"])
+            .assert()
+            .success();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["--notebook", notebook, "rename", "--last", "shared"])
+            .assert()
+            .success();
+    }
+    let editor = temp.path().join("editor");
+    fs::write(
+        &editor,
+        r#"#!/bin/sh
+printf '%s' "$1" > "$JD_TEST_READY"
+n=0
+while ! test -f "$JD_TEST_OTHER"; do
+  n=$((n + 1))
+  test "$n" -lt 500 || exit 1
+  sleep 0.01
+done
+printf '%s' "$JD_TEST_CONTENT" > "$1"
+"#,
+    )?;
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o700))?;
+    let mut processes = Vec::new();
+    for (notebook, other) in [("one", "two"), ("two", "one")] {
+        processes.push(
+            ProcessCommand::new(env!("CARGO_BIN_EXE_jd"))
+                .env("JD_DIR", &root)
+                .env("EDITOR", &editor)
+                .env("JD_TEST_READY", temp.path().join(notebook))
+                .env("JD_TEST_OTHER", temp.path().join(other))
+                .env("JD_TEST_CONTENT", format!("{notebook} edited"))
+                .args(["--notebook", notebook, "edit", "--last"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+    }
+    for process in processes {
+        let output = process.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_ne!(
+        fs::read(temp.path().join("one"))?,
+        fs::read(temp.path().join("two"))?
+    );
+    for notebook in ["one", "two"] {
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["--notebook", notebook, "show", "--last"])
+            .assert()
+            .success()
+            .stdout(format!("{notebook} edited"));
+        assert!(
+            fs::read(root.join("notebooks").join(notebook).join("shared.md"))?
+                .starts_with(b"age-encryption.org")
+        );
+    }
+    Ok(())
+}
