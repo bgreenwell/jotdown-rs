@@ -3,10 +3,12 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use age::{
-    x25519::{Identity, Recipient},
-    Encryptor,
-};
+use age::{x25519::Identity, Encryptor};
+
+// Preserve jd's existing age1 key/config format. A switch to PQ recipients
+// requires a separate compatibility and key-migration design.
+#[allow(deprecated)]
+pub type LegacyRecipient = age::x25519::Recipient;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use which::which;
@@ -378,11 +380,11 @@ pub fn edit_note_file(path: &Path) -> Result<()> {
 pub fn encode_note(content: &str) -> Result<Vec<u8>> {
     let (config, _) = cached_crypto_state()?;
     if let Some(recipient_str) = config.recipient {
-        let recipient: Recipient = recipient_str
+        let recipient: LegacyRecipient = recipient_str
             .parse()
             .map_err(|e| anyhow!("Failed to parse recipient from config: {}", e))?;
-        let encryptor = Encryptor::with_recipients(vec![Box::new(recipient)])
-            .ok_or_else(|| anyhow!("Failed to create encryptor"))?;
+        let encryptor =
+            Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))?;
         let mut encrypted = vec![];
         let mut writer = encryptor.wrap_output(&mut encrypted)?;
         writer.write_all(content.as_bytes())?;
@@ -411,14 +413,9 @@ pub fn read_note_file(path: &Path) -> Result<String> {
             .map_err(|_| anyhow!("Failed to parse identity file."))?;
         let decryptor = age::Decryptor::new(&file_bytes as &[u8])?;
         let mut decrypted_bytes = vec![];
-        if let age::Decryptor::Recipients(reader) = decryptor {
-            let identities: Vec<Box<dyn age::Identity>> = vec![Box::new(identity)];
-            reader
-                .decrypt(identities.iter().map(|i| i.as_ref()))?
-                .read_to_end(&mut decrypted_bytes)?;
-        } else {
-            bail!("Expected recipients-based encryption");
-        }
+        decryptor
+            .decrypt(std::iter::once(&identity as &dyn age::Identity))?
+            .read_to_end(&mut decrypted_bytes)?;
         Ok(String::from_utf8(decrypted_bytes)?)
     } else {
         Ok(String::from_utf8(file_bytes)?)

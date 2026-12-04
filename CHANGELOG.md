@@ -10,6 +10,7 @@ All notable changes to this project are documented in this file. The format is b
 - `jd notebook use <name> --shell <bash|zsh|fish|powershell>` emits shell-appropriate syntax for switching notebooks; previously only bash/zsh syntax was ever printed, silently producing invalid output in fish and PowerShell despite Windows being a supported platform.
 
 ### Fixed
+- Updated encryption, archive, and transitive dependencies to address known security vulnerabilities, while retaining support for existing encrypted notes.
 - Imports reject duplicate filenames and unsafe archive paths. Failed imports leave no partial notebook and can be retried after correcting the input.
 - Unicode note names and large collision suffixes no longer panic during sorting or date filtering.
 - Metadata edits preserve body indentation, blank lines, trailing whitespace, and line endings. Frontmatter fences must occupy complete lines.

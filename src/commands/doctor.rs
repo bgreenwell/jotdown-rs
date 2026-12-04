@@ -113,7 +113,7 @@ fn inspect(root: &Path, report: &mut Report) -> Result<()> {
         Some(text) => match toml::from_str::<toml::Table>(&text) {
             Ok(table) => match table.get("recipient") {
                 Some(toml::Value::String(key)) => {
-                    if key.parse::<age::x25519::Recipient>().is_err() {
+                    if key.parse::<helpers::LegacyRecipient>().is_err() {
                         report.problem(
                             "invalid_recipient",
                             &config_path,
@@ -294,9 +294,7 @@ fn sorted_entries(path: &Path) -> Result<Vec<PathBuf>> {
 
 fn decrypt(bytes: &[u8], identity: Option<&age::x25519::Identity>) -> Result<String> {
     let identity = identity.context("Missing identity")?;
-    let age::Decryptor::Recipients(reader) = age::Decryptor::new(bytes)? else {
-        bail!("Unsupported encryption");
-    };
+    let reader = age::Decryptor::new(bytes)?;
     let mut content = String::new();
     reader
         .decrypt(std::iter::once(identity as &dyn age::Identity))?

@@ -126,6 +126,8 @@ pub fn command_init(git: bool, encrypt: bool) -> Result<()> {
     }
 
     if encrypt {
+        // Keep the existing age1 identity format until key migration is designed.
+        #[allow(deprecated)]
         let identity = x25519::Identity::generate();
         let recipient = identity.to_public();
         let identity_path = root_dir.join("identity.txt");
@@ -204,14 +206,12 @@ pub fn command_decrypt(force: bool) -> Result<()> {
                     }
 
                     let decryptor = Decryptor::new(&file_bytes as &[u8])?;
-                    if let Decryptor::Recipients(reader) = decryptor {
-                        let mut decrypted_bytes = vec![];
-                        reader
-                            .decrypt(identities.iter().map(|i| i.as_ref()))?
-                            .read_to_end(&mut decrypted_bytes)?;
-                        crate::storage::atomic_write(&path, &decrypted_bytes)?;
-                        println!("  - Decrypted {:?}", path.file_name().unwrap());
-                    }
+                    let mut decrypted_bytes = vec![];
+                    decryptor
+                        .decrypt(identities.iter().map(|i| i.as_ref()))?
+                        .read_to_end(&mut decrypted_bytes)?;
+                    crate::storage::atomic_write(&path, &decrypted_bytes)?;
+                    println!("  - Decrypted {:?}", path.file_name().unwrap());
                 }
             }
         }

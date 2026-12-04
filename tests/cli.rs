@@ -3616,3 +3616,32 @@ mod doctor_regressions {
         Ok(())
     }
 }
+
+#[test]
+fn legacy_age_notes_remain_readable_after_crypto_upgrade() -> TestResult {
+    let (_temp, root) = setup();
+    fs::write(
+        root.join("identity.txt"),
+        include_bytes!("fixtures/legacy-age-identity.txt"),
+    )?;
+    fs::write(
+        root.join("notebooks/default/legacy.md"),
+        include_bytes!("fixtures/legacy-age-note.age"),
+    )?;
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["show", "--last"])
+        .assert()
+        .success()
+        .stdout("Compatibility fixture from age 0.10.1");
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["decrypt", "--force"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(root.join("notebooks/default/legacy.md"))?,
+        "Compatibility fixture from age 0.10.1"
+    );
+    Ok(())
+}

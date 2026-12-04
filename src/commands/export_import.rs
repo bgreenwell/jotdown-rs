@@ -147,7 +147,7 @@ fn import_from_zip(file_path: &Path) -> Result<()> {
     // supported only when every entry has a unique, safe basename.
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        let name = entry.name().replace('\\', "/");
+        let name = entry.name()?.replace('\\', "/");
         if name.starts_with('/')
             || name.contains(':')
             || name.split('/').any(|p| p == "." || p == "..")
