@@ -3726,3 +3726,16 @@ printf '%s' "$JD_TEST_CONTENT" > "$1"
     }
     Ok(())
 }
+
+#[test]
+fn shell_doctor_does_not_create_an_overridden_notebook() -> TestResult {
+    let (_temp, root) = setup();
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .arg("shell")
+        .write_stdin("doctor --notebook not-created\nexit\n")
+        .assert()
+        .success();
+    assert!(!root.join("notebooks/not-created").exists());
+    Ok(())
+}

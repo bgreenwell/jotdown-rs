@@ -194,6 +194,12 @@ pub fn command_shell() -> Result<()> {
 
                 match crate::cli::Cli::try_parse_from(args) {
                     Ok(cli) => {
+                        // Doctor must bypass helpers that create notebook directories,
+                        // including when invoked with --notebook inside this shell.
+                        if let Some(crate::cli::Commands::Doctor { format }) = cli.command {
+                            super::command_doctor(format);
+                            continue;
+                        }
                         let notebook_override = cli
                             .notebook
                             .clone()
