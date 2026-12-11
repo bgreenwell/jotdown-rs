@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -105,71 +106,90 @@ pub fn command_import(args: ImportArgs) -> Result<()> {
     Ok(())
 }
 
-fn import_from_zip(file_path: &Path) -> Result<()> {
-    let file = File::open(file_path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let notebook_name = file_path.file_stem().unwrap().to_string_lossy().to_string();
-    let notebooks_dir = get_notebooks_dir()?;
-    let new_notebook_path = notebooks_dir.join(&notebook_name);
-
-    if new_notebook_path.exists() {
-        bail!("A notebook named '{}' already exists. Please rename the zip file or the existing notebook.", notebook_name);
+fn validate_filename(name: &str, seen: &mut HashSet<String>) -> Result<()> {
+    if !helpers::is_valid_note_filename(name) || name.contains(['\\', ':', '\0']) {
+        bail!("Invalid filename in import file: '{name}'.");
     }
-    fs::create_dir_all(&new_notebook_path)?;
+    if !seen.insert(name.to_lowercase()) {
+        bail!("Duplicate destination filename in import: '{name}'.");
+    }
+    Ok(())
+}
 
+fn import_destination(name: &str) -> Result<std::path::PathBuf> {
+    if !is_valid_notebook_name(name) {
+        bail!("Invalid notebook name in import file: '{name}'.");
+    }
+    let destination = get_notebooks_dir()?.join(name);
+    if fs::symlink_metadata(&destination).is_ok() {
+        bail!("A notebook named '{name}' already exists.");
+    }
+    Ok(destination)
+}
+
+fn write_import_note(dir: &Path, filename: &str, content: &str) -> Result<()> {
+    if !crate::storage::create_note(&dir.join(filename), &helpers::encode_note(content)?)? {
+        bail!("Filename collision on this filesystem: '{filename}'");
+    }
+    Ok(())
+}
+
+fn import_from_zip(file_path: &Path) -> Result<()> {
+    let mut archive = ZipArchive::new(File::open(file_path)?)?;
+    let notebook_name = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("Invalid archive filename"))?;
+    let destination = import_destination(notebook_name)?;
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    // Validate the complete directory before writing any note. Flattening is
+    // supported only when every entry has a unique, safe basename.
     for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        // Directory entries would otherwise be created as empty files.
-        if file.is_dir() {
+        let entry = archive.by_index(i)?;
+        let name = entry.name()?.replace('\\', "/");
+        if name.starts_with('/')
+            || name.contains(':')
+            || name.split('/').any(|p| p == "." || p == "..")
+        {
+            bail!("Invalid entry name in archive: '{name}'");
+        }
+        if entry.is_dir() {
+            names.push(None);
             continue;
         }
-        // Reject entries with path traversal components or absolute paths.
-        let entry_name = file.name().to_string();
-        let safe_name = Path::new(&entry_name)
-            .file_name()
-            .ok_or_else(|| anyhow!("Invalid entry name in archive: '{}'", entry_name))?
-            .to_owned();
-        let outpath = new_notebook_path.join(safe_name);
-        let mut content = String::new();
-        file.read_to_string(&mut content)
-            .with_context(|| format!("Archive entry '{entry_name}' is not valid UTF-8 text"))?;
-        // Route through write_note_file so notes are encrypted when enabled.
-        helpers::write_note_file(&outpath, &content)?;
+        let filename = name.rsplit('/').next().unwrap_or("").to_string();
+        validate_filename(&filename, &mut seen)?;
+        names.push(Some(filename));
     }
-
+    let staging = crate::storage::private_temp_dir(&helpers::get_jd_dir_root()?, ".jd-import-")?;
+    for (i, name) in names.into_iter().enumerate() {
+        if let Some(filename) = name {
+            let mut content = String::new();
+            archive
+                .by_index(i)?
+                .read_to_string(&mut content)
+                .with_context(|| format!("Archive entry '{filename}' is not valid UTF-8 text"))?;
+            write_import_note(staging.path(), &filename, &content)?;
+        }
+    }
+    crate::storage::publish_directory(staging.path(), &destination)?;
     println!("Successfully imported notebook '{notebook_name}' from {file_path:?}");
     Ok(())
 }
 
 fn import_from_json(file_path: &Path) -> Result<()> {
-    let json_string = fs::read_to_string(file_path)?;
-    let export_data: JsonExport = serde_json::from_str(&json_string)?;
-    if !is_valid_notebook_name(&export_data.notebook_name) {
-        bail!(
-            "Invalid notebook name in import file: '{}'.",
-            export_data.notebook_name
-        );
+    let export_data: JsonExport = serde_json::from_str(&fs::read_to_string(file_path)?)?;
+    let destination = import_destination(&export_data.notebook_name)?;
+    let mut seen = HashSet::new();
+    for jot in &export_data.jots {
+        validate_filename(&jot.filename, &mut seen)?;
     }
-    let notebooks_dir = get_notebooks_dir()?;
-    let new_notebook_path = notebooks_dir.join(&export_data.notebook_name);
-
-    if new_notebook_path.exists() {
-        bail!(
-            "A notebook named '{}' already exists.",
-            export_data.notebook_name
-        );
-    }
-    fs::create_dir_all(&new_notebook_path)?;
-
+    let staging = crate::storage::private_temp_dir(&helpers::get_jd_dir_root()?, ".jd-import-")?;
     for jot in export_data.jots {
-        // Reject filenames with path traversal components or absolute paths.
-        if !helpers::is_valid_note_filename(&jot.filename) {
-            bail!("Invalid filename in import file: '{}'.", jot.filename);
-        }
-        let jot_path = new_notebook_path.join(jot.filename);
-        helpers::write_note_file(&jot_path, &jot.content)?;
+        write_import_note(staging.path(), &jot.filename, &jot.content)?;
     }
-
+    crate::storage::publish_directory(staging.path(), &destination)?;
     println!(
         "Successfully imported notebook '{}' from {:?}",
         export_data.notebook_name, file_path

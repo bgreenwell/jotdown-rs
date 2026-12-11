@@ -2951,3 +2951,813 @@ mod done_command {
         Ok(())
     }
 }
+
+mod storage_regressions {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_captures_retain_every_payload() -> TestResult {
+        for encrypted in [false, true] {
+            let (_temp, root) = setup();
+            if encrypted {
+                Command::cargo_bin("jd")?
+                    .env("JD_DIR", &root)
+                    .args(["init", "--encrypt"])
+                    .assert()
+                    .success();
+            }
+            let barrier = Arc::new(Barrier::new(24));
+            let threads: Vec<_> = (0..24)
+                .map(|i| {
+                    let root = root.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        Command::cargo_bin("jd")
+                            .unwrap()
+                            .env("JD_DIR", root)
+                            .arg(format!("payload-{i}"))
+                            .assert()
+                            .success();
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().expect("capture thread failed");
+            }
+            let output = Command::cargo_bin("jd")?
+                .env("JD_DIR", &root)
+                .args(["list", "100", "--format", "json"])
+                .output()?;
+            assert!(output.status.success());
+            let notes: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            let contents: HashSet<_> = notes
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(contents.len(), 24);
+            for i in 0..24 {
+                assert!(contents.contains(format!("payload-{i}").as_str()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_daily_appends_retain_every_message() -> TestResult {
+        let (_temp, root) = setup();
+        let barrier = Arc::new(Barrier::new(24));
+        let threads: Vec<_> = (0..24)
+            .map(|i| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Command::cargo_bin("jd")
+                        .unwrap()
+                        .env("JD_DIR", root)
+                        .args(["daily", &format!("message-{i}")])
+                        .assert()
+                        .success();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("append thread failed");
+        }
+        let output = Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["show", "--last", "--raw"])
+            .output()?;
+        let body = String::from_utf8(output.stdout)?;
+        let lines: HashSet<_> = body.lines().collect();
+        for i in 0..24 {
+            assert!(lines.contains(format!("message-{i}").as_str()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod private_editor_regressions {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn editor_copy_stays_outside_journal_and_sync() -> TestResult {
+        let (outer, _) = setup();
+        let root = outer.path().join("journal");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["init", "--git", "--encrypt"])
+            .assert()
+            .success();
+        assert!(git(&["config", "user.name", "Audit"]).status.success());
+        assert!(git(&["config", "user.email", "audit@example.invalid"])
+            .status
+            .success());
+        assert!(git(&["config", "commit.gpgsign", "false"]).status.success());
+        let remote = outer.path().join("remote.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&remote)
+            .output()?
+            .status
+            .success());
+        assert!(git(&["remote", "add", "origin", remote.to_str().unwrap()])
+            .status
+            .success());
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("private payload")
+            .assert()
+            .success();
+        fs::create_dir_all(root.join("tmp"))?;
+        fs::write(root.join("tmp/legacy.md"), "old plaintext")?;
+        fs::write(root.join("history.txt"), "old history")?;
+        assert!(git(&["add", "--force", "tmp/legacy.md", "history.txt"])
+            .status
+            .success());
+        let editor = outer.path().join("editor");
+        fs::write(
+            &editor,
+            "#!/bin/sh\nprintf '%s' \"$1\" > \"$JD_TEST_SEEN\"\n\"$JD_TEST_BIN\" sync\n",
+        )?;
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o700))?;
+        let seen = outer.path().join("seen");
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .env("TMPDIR", root.join("tmp"))
+            .env("EDITOR", editor)
+            .env("JD_TEST_BIN", env!("CARGO_BIN_EXE_jd"))
+            .env("JD_TEST_SEEN", &seen)
+            .args(["edit", "--last"])
+            .assert()
+            .success();
+        let work_path = PathBuf::from(fs::read_to_string(seen)?);
+        assert!(!work_path.starts_with(root.canonicalize()?));
+        assert!(!work_path.exists());
+        let tracked = String::from_utf8(git(&["ls-files"]).stdout)?;
+        for private in [
+            "tmp/",
+            "history.txt",
+            ".jd.lock",
+            "identity.txt",
+            "config.toml",
+        ] {
+            assert!(!tracked.contains(private), "{tracked}");
+        }
+        assert!(root.join("tmp/legacy.md").exists());
+        assert!(root.join("history.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn editor_conflict_retains_work_without_overwriting_note() -> TestResult {
+        let (outer, root) = setup();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("original")
+            .assert()
+            .success();
+        let editor = outer.path().join("editor");
+        fs::write(&editor, "#!/bin/sh\nprintf '%s' \"$1\" > \"$JD_TEST_SEEN\"\nprintf 'my edit' > \"$1\"\n\"$JD_TEST_BIN\" append --last concurrent\n")?;
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o700))?;
+        let seen = outer.path().join("seen");
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .env("EDITOR", editor)
+            .env("JD_TEST_BIN", env!("CARGO_BIN_EXE_jd"))
+            .env("JD_TEST_SEEN", &seen)
+            .args(["edit", "--last"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Note changed while the editor was open",
+            ));
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["show", "--last"])
+            .assert()
+            .success()
+            .stdout("original\nconcurrent\n");
+        let retained = PathBuf::from(fs::read_to_string(seen)?);
+        assert_eq!(fs::read_to_string(&retained)?, "my edit");
+        assert_eq!(fs::metadata(&retained)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(retained.parent().unwrap())?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(retained.parent().unwrap())?;
+        Ok(())
+    }
+}
+
+mod history_regressions {
+    use super::*;
+
+    #[test]
+    fn plaintext_history_is_journal_specific_and_private() -> TestResult {
+        let (_temp, root) = setup();
+        let (_other, other) = setup();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("shell")
+            .write_stdin("history marker\nexit\n")
+            .assert()
+            .success();
+        assert!(fs::read_to_string(root.join("history.txt"))?.contains("history marker"));
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &other)
+            .arg("shell")
+            .write_stdin("exit\n")
+            .assert()
+            .success();
+        assert!(!fs::read_to_string(other.join("history.txt"))?.contains("history marker"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(root.join("history.txt"))?.permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encryption_never_persists_shell_input() -> TestResult {
+        for enabled_before_start in [false, true] {
+            let (_temp, root) = setup();
+            if enabled_before_start {
+                Command::cargo_bin("jd")?
+                    .env("JD_DIR", &root)
+                    .args(["init", "--encrypt"])
+                    .assert()
+                    .success();
+            }
+            Command::cargo_bin("jd")?
+                .env("JD_DIR", &root)
+                .arg("shell")
+                .write_stdin("init --encrypt\nprivate marker\ndecrypt --force\nexit\n")
+                .assert()
+                .success();
+            assert!(
+                !root.join("history.txt").exists(),
+                "session must remain memory-only after decrypt"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn sync_retries_failed_push_without_new_changes() -> TestResult {
+    let (temp, _) = setup();
+    let root = temp.path().join("journal");
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["init", "--git"])
+        .assert()
+        .success();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (key, value) in [
+        ("user.name", "Audit"),
+        ("user.email", "audit@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(git(&["config", key, value]).status.success());
+    }
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .arg("pending push")
+        .assert()
+        .success();
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .arg("sync")
+        .assert()
+        .failure();
+    let commit = git(&["rev-parse", "HEAD"]).stdout;
+    let remote = temp.path().join("remote.git");
+    assert!(std::process::Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&remote)
+        .output()?
+        .status
+        .success());
+    assert!(git(&["remote", "add", "origin", remote.to_str().unwrap()])
+        .status
+        .success());
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .arg("sync")
+        .assert()
+        .success();
+    assert_eq!(git(&["rev-parse", "HEAD"]).stdout, commit);
+    let remote_refs = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&remote)
+        .arg("show-ref")
+        .output()?;
+    assert!(remote_refs.status.success());
+    assert!(String::from_utf8(remote_refs.stdout)?.contains(String::from_utf8(commit)?.trim()));
+    Ok(())
+}
+
+#[test]
+fn metadata_edits_preserve_exact_body_suffix() -> TestResult {
+    for fence in ["+++", "---"] {
+        for body in ["\n    code\n\n", "\r\n\r\n\tcode  \r\n", "    code", "\n"] {
+            let (_temp, root) = setup();
+            let note = root.join("notebooks/default/example.md");
+            fs::write(
+                &note,
+                format!("{fence}\r\ntitle = \"Old\"\r\n{fence}\r\n{body}"),
+            )?;
+            for args in [
+                vec!["pin", "--last"],
+                vec!["tag", "add", "--last", "tag"],
+                vec!["property", "set", "--last", "key", "value"],
+                vec!["rename", "--last", "renamed"],
+            ] {
+                Command::cargo_bin("jd")?
+                    .env("JD_DIR", &root)
+                    .args(args)
+                    .assert()
+                    .success();
+                let path = if note.exists() {
+                    note.clone()
+                } else {
+                    root.join("notebooks/default/renamed.md")
+                };
+                let raw = fs::read_to_string(path)?;
+                let suffix = raw
+                    .strip_prefix("+++\n")
+                    .unwrap()
+                    .split_once("+++\n")
+                    .unwrap()
+                    .1;
+                assert_eq!(suffix, body);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fence_prefixes_in_plain_markdown_are_not_frontmatter() -> TestResult {
+    let (_temp, root) = setup();
+    let content = "++++ heading\nordinary content\n+++not a fence\n";
+    fs::write(root.join("notebooks/default/example.md"), content)?;
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["show", "--last", "--raw"])
+        .assert()
+        .success()
+        .stdout(content);
+    Ok(())
+}
+
+#[test]
+fn unicode_names_and_large_suffixes_remain_usable() -> TestResult {
+    let (_temp, root) = setup();
+    for filename in [
+        "日本語のメモ.md",
+        "éééa-1.md",
+        "2026-12-02-120000-4294967295.md",
+        "ordinary.md",
+    ] {
+        fs::write(root.join("notebooks/default").join(filename), "body")?;
+    }
+    for args in [
+        vec!["list", "100"],
+        vec!["week"],
+        vec!["on", "2026-12-01..2026-12-31"],
+        vec!["show", "éééa"],
+    ] {
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(args)
+            .assert()
+            .success();
+    }
+    Ok(())
+}
+
+mod transactional_import_regressions {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn zip_import_rejects_collisions_and_rolls_back_bad_content() -> TestResult {
+        for entries in [
+            vec![
+                ("a/note.md", b"first".as_slice()),
+                ("b/note.md", b"second".as_slice()),
+            ],
+            vec![("note.md", b"first".as_slice()), ("bad.md", &[0xff])],
+            vec![("../escape.md", b"bad".as_slice())],
+        ] {
+            let (temp, root) = setup();
+            let archive = temp.path().join("imported.zip");
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
+            for (name, bytes) in entries {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+                zip.write_all(bytes)?;
+            }
+            zip.finish()?;
+            Command::cargo_bin("jd")?
+                .env("JD_DIR", &root)
+                .arg("import")
+                .arg(&archive)
+                .assert()
+                .failure();
+            assert!(!root.join("notebooks/imported").exists());
+            assert!(!fs::read_dir(&root)?.any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".jd-import-")));
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
+            zip.start_file("nested/good.md", zip::write::SimpleFileOptions::default())?;
+            zip.write_all(b"repaired")?;
+            zip.finish()?;
+            Command::cargo_bin("jd")?
+                .env("JD_DIR", &root)
+                .arg("import")
+                .arg(&archive)
+                .assert()
+                .success();
+            assert_eq!(
+                fs::read_to_string(root.join("notebooks/imported/good.md"))?,
+                "repaired"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_import_rejects_duplicates_without_publishing() -> TestResult {
+        let (temp, root) = setup();
+        let file = temp.path().join("input.json");
+        fs::write(
+            &file,
+            r#"{"notebook_name":"imported","jots":[{"filename":"a.md","content":"first"},{"filename":"a.md","content":"second"}]}"#,
+        )?;
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("import")
+            .arg(file)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Duplicate destination"));
+        assert!(!root.join("notebooks/imported").exists());
+        Ok(())
+    }
+}
+
+mod doctor_regressions {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    fn snapshot(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+        fn walk(
+            root: &Path,
+            path: &Path,
+            out: &mut BTreeMap<PathBuf, Vec<u8>>,
+        ) -> std::io::Result<()> {
+            for entry in fs::read_dir(path)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    walk(root, &path, out)?;
+                } else {
+                    out.insert(path.strip_prefix(root).unwrap().into(), fs::read(path)?);
+                }
+            }
+            Ok(())
+        }
+        let mut result = BTreeMap::new();
+        walk(root, root, &mut result)?;
+        Ok(result)
+    }
+
+    fn assert_snapshot_unchanged(
+        before: BTreeMap<PathBuf, Vec<u8>>,
+        after: BTreeMap<PathBuf, Vec<u8>>,
+    ) {
+        let changed: std::collections::BTreeSet<_> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|path| before.get(*path) != after.get(*path))
+            .cloned()
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "doctor changed these paths: {changed:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_does_not_initialize_or_migrate() -> TestResult {
+        let (temp, _) = setup();
+        let missing = temp.path().join("missing");
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &missing)
+            .arg("doctor")
+            .assert()
+            .code(1);
+        assert!(!missing.exists());
+        let legacy = temp.path().join("legacy");
+        fs::create_dir_all(legacy.join("entries"))?;
+        fs::write(legacy.join("entries/note.md"), "body")?;
+        let before = snapshot(&legacy)?;
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &legacy)
+            .arg("doctor")
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("legacy_layout"));
+        assert_snapshot_unchanged(before, snapshot(&legacy)?);
+        assert!(!legacy.join("notebooks").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_reports_problems_without_leaking_contents_or_writing() -> TestResult {
+        let (_temp, root) = setup();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["init", "--encrypt"])
+            .assert()
+            .success();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("secret note marker")
+            .assert()
+            .success();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("doctor")
+            .assert()
+            .success();
+        fs::write(
+            root.join("notebooks/default/bad.md"),
+            "+++\nSECRET_INVALID_TOML\n+++\nbody",
+        )?;
+        fs::create_dir(root.join("tmp"))?;
+        fs::write(root.join("tmp/leftover.md"), "SECRET_TEMP_CONTENT")?;
+        fs::write(root.join("history.txt"), "SECRET_HISTORY")?;
+        fs::write(
+            root.join("config.toml"),
+            "recipient = \"invalid-recipient\"",
+        )?;
+        let before = snapshot(&root)?;
+        let output = Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["doctor", "--format", "json"])
+            .assert()
+            .code(1)
+            .get_output()
+            .stdout
+            .clone();
+        let report: serde_json::Value = serde_json::from_slice(&output)?;
+        let codes: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["code"].as_str().unwrap())
+            .collect();
+        for code in [
+            "invalid_recipient",
+            "key_mismatch",
+            "plaintext_temporary_files",
+            "plaintext_history",
+            "malformed_note",
+        ] {
+            assert!(codes.contains(&code), "missing {code}");
+        }
+        assert!(!String::from_utf8(output)?.contains("SECRET"));
+        assert_snapshot_unchanged(before, snapshot(&root)?);
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_reports_unpushed_commits_without_touching_git() -> TestResult {
+        let (temp, _) = setup();
+        let root = temp.path().join("journal");
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("init")
+            .assert()
+            .success();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init"]).status.success());
+        // Configure before the first commit: new Git versions can detach
+        // maintenance, which would race a filesystem snapshot independently
+        // of the doctor command under test.
+        for (key, value) in [
+            ("maintenance.auto", "false"),
+            ("gc.auto", "0"),
+            ("user.name", "Audit"),
+            ("user.email", "audit@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            assert!(git(&["config", key, value]).status.success());
+        }
+        let remote = temp.path().join("remote.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&remote)
+            .output()?
+            .status
+            .success());
+        assert!(git(&["remote", "add", "origin", remote.to_str().unwrap()])
+            .status
+            .success());
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("sync")
+            .assert()
+            .success();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("pending")
+            .assert()
+            .success();
+        assert!(git(&["add", "notebooks"]).status.success());
+        assert!(git(&["commit", "-m", "pending"]).status.success());
+        let before = snapshot(&root)?;
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("doctor")
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("unpushed_commits"));
+        assert_snapshot_unchanged(before, snapshot(&root)?);
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_distinguishes_inspection_errors() -> TestResult {
+        let (_temp, root) = setup();
+        fs::create_dir(root.join("config.toml"))?;
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .arg("doctor")
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("inspection_failed"));
+        Ok(())
+    }
+}
+
+#[test]
+fn legacy_age_notes_remain_readable_after_crypto_upgrade() -> TestResult {
+    let (_temp, root) = setup();
+    fs::write(
+        root.join("identity.txt"),
+        include_bytes!("fixtures/legacy-age-identity.txt"),
+    )?;
+    fs::write(
+        root.join("notebooks/default/legacy.md"),
+        include_bytes!("fixtures/legacy-age-note.age"),
+    )?;
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["show", "--last"])
+        .assert()
+        .success()
+        .stdout("Compatibility fixture from age 0.10.1");
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["decrypt", "--force"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(root.join("notebooks/default/legacy.md"))?,
+        "Compatibility fixture from age 0.10.1"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn concurrent_editors_with_same_filename_keep_notebooks_separate() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command as ProcessCommand, Stdio};
+    let (temp, _) = setup();
+    let root = temp.path().join("journal");
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .args(["init", "--encrypt"])
+        .assert()
+        .success();
+    for notebook in ["one", "two"] {
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["--notebook", notebook, "original"])
+            .assert()
+            .success();
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["--notebook", notebook, "rename", "--last", "shared"])
+            .assert()
+            .success();
+    }
+    let editor = temp.path().join("editor");
+    fs::write(
+        &editor,
+        r#"#!/bin/sh
+printf '%s' "$1" > "$JD_TEST_READY"
+n=0
+while ! test -f "$JD_TEST_OTHER"; do
+  n=$((n + 1))
+  test "$n" -lt 500 || exit 1
+  sleep 0.01
+done
+printf '%s' "$JD_TEST_CONTENT" > "$1"
+"#,
+    )?;
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o700))?;
+    let mut processes = Vec::new();
+    for (notebook, other) in [("one", "two"), ("two", "one")] {
+        processes.push(
+            ProcessCommand::new(env!("CARGO_BIN_EXE_jd"))
+                .env("JD_DIR", &root)
+                .env("EDITOR", &editor)
+                .env("JD_TEST_READY", temp.path().join(notebook))
+                .env("JD_TEST_OTHER", temp.path().join(other))
+                .env("JD_TEST_CONTENT", format!("{notebook} edited"))
+                .args(["--notebook", notebook, "edit", "--last"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+    }
+    for process in processes {
+        let output = process.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_ne!(
+        fs::read(temp.path().join("one"))?,
+        fs::read(temp.path().join("two"))?
+    );
+    for notebook in ["one", "two"] {
+        Command::cargo_bin("jd")?
+            .env("JD_DIR", &root)
+            .args(["--notebook", notebook, "show", "--last"])
+            .assert()
+            .success()
+            .stdout(format!("{notebook} edited"));
+        assert!(
+            fs::read(root.join("notebooks").join(notebook).join("shared.md"))?
+                .starts_with(b"age-encryption.org")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_doctor_does_not_create_an_overridden_notebook() -> TestResult {
+    let (_temp, root) = setup();
+    Command::cargo_bin("jd")?
+        .env("JD_DIR", &root)
+        .arg("shell")
+        .write_stdin("doctor --notebook not-created\nexit\n")
+        .assert()
+        .success();
+    assert!(!root.join("notebooks/not-created").exists());
+    Ok(())
+}

@@ -3,6 +3,7 @@
 
 mod capture;
 mod clean;
+mod doctor;
 mod export_import;
 mod git;
 mod info;
@@ -16,6 +17,7 @@ mod tag;
 
 pub use capture::{command_down, command_edit, command_new, command_task};
 pub use clean::command_clean;
+pub use doctor::command_doctor;
 pub use export_import::{command_export, command_import};
 pub use git::{command_decrypt, command_init, command_sync};
 pub use info::command_info;

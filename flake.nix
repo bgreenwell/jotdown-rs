@@ -33,7 +33,8 @@
           };
           doCheck = true;
 
-          nativeBuildInputs = [ pkgs.git ];
+          nativeBuildInputs = [ pkgs.git pkgs.pkg-config ];
+          buildInputs = [ pkgs.zstd pkgs.oniguruma ];
 
           meta = with pkgs.lib; {
             description = "A minimalist, command-line jotting utility that's fast, private, and git-friendly";

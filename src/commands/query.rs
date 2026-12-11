@@ -280,10 +280,11 @@ pub fn command_by_week(entries_dir: &Path, compile: bool, format: OutputFormat) 
 
 /// Extracts the date from a jd-generated note ID (`YYYY-MM-DD…`), if any.
 fn note_date_from_id(id: &str) -> Option<NaiveDate> {
-    if id.len() < 10 {
+    let prefix = id.get(..10)?;
+    if !prefix.is_ascii() {
         return None;
     }
-    NaiveDate::parse_from_str(&id[0..10], "%Y-%m-%d").ok()
+    NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
 }
 
 pub fn command_on(
@@ -334,7 +335,7 @@ pub fn command_show(note_path: PathBuf, raw: bool) -> Result<()> {
 
     if raw {
         if let Some(body_start) = helpers::frontmatter_body_offset(&content) {
-            print!("{}", content[body_start..].trim_start());
+            print!("{}", &content[body_start..]);
         } else {
             print!("{content}");
         }
@@ -381,4 +382,16 @@ pub fn command_delete(note_path: PathBuf, force: bool) -> Result<()> {
     fs::remove_file(&note_path)?;
     println!("Successfully deleted '{filename}'.");
     Ok(())
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::note_date_from_id;
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn arbitrary_ids_never_panic(id in any::<String>()) {
+            let _ = note_date_from_id(&id);
+        }
+    }
 }
