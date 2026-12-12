@@ -567,6 +567,8 @@ Open an issue or submit a pull request on GitHub.
 
 Validate changes with `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. CI also checks Rust 1.88 compatibility and runs `cargo audit` against current RustSec advisories on pull requests and weekly. Advisory warnings remain visible; there is no blanket ignore list.
 
+See [dependency maintenance](DEPENDENCY_MAINTENANCE.md) for the remaining upstream warnings, migration criteria, and verification steps.
+
 ## License
 
 MIT License.
