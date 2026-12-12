@@ -5,7 +5,7 @@ use std::process::Command;
 
 use age::{secrecy::ExposeSecret, x25519, Decryptor, Identity};
 use anyhow::{anyhow, bail, Result};
-use chrono::Local;
+use jiff::ZonedDateTime;
 
 use crate::helpers::{self, get_jd_dir_root, get_notebooks_dir};
 
@@ -302,7 +302,10 @@ pub fn command_sync() -> Result<()> {
     match staged.code() {
         Some(0) => println!("No new changes to commit; checking push..."),
         Some(1) => {
-            let commit_message = format!("jd sync: {}", Local::now().to_rfc2822());
+            let commit_message = format!(
+                "jd sync: {}",
+                crate::calendar::sync_timestamp(&ZonedDateTime::now())
+            );
             // Use the user's own git identity (global/local config, signing keys,
             // hooks) by default. Only fall back to a synthetic jd identity if the
             // user truly has none configured anywhere — retrying is simpler and more

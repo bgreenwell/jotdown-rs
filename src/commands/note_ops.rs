@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
-use chrono::Local;
+use jiff::ZonedDateTime;
 
 use crate::helpers::{
     self, get_note_path_for_action, get_notebooks_dir, is_valid_notebook_name, note_id_from_path,
@@ -184,7 +184,7 @@ pub fn command_done(
 }
 
 pub fn command_daily(entries_dir: &Path, message: &str) -> Result<()> {
-    let today = Local::now().format("%Y-%m-%d").to_string();
+    let today = ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
     let filename = format!("{}.md", today);
     let note_path = entries_dir.join(&filename);
 

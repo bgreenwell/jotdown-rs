@@ -434,7 +434,7 @@ pub fn note_sort_key(path: &Path) -> (String, u64) {
         if let Ok(n) = suffix.parse::<u32>() {
             if base.len() == 17
                 && base.is_ascii()
-                && chrono::NaiveDateTime::parse_from_str(base, "%Y-%m-%d-%H%M%S").is_ok()
+                && jiff::civil::DateTime::strptime("%Y-%m-%d-%H%M%S", base).is_ok()
             {
                 return (base.to_string(), u64::from(n) + 1);
             }
