@@ -11,8 +11,9 @@ does not suppress advisories.
 
 ## Work and dependencies
 
-The implementation PRs are independent branches based on `devel`. Review them in
-this order, then check the combined dependency tree after merging:
+The date/time branch includes the verified skim update and resolves their shared
+lockfile changes. Merge the PRs in this order; PR #22 then shows only its additional
+date/time changes. Check the combined dependency tree after merging:
 
 1. [Skim cleanup, PR #21](https://github.com/bgreenwell/jotdown-rs/pull/21): upgrade
    0.10.4 to 0.20.5, removing the old `nix`/`pin-utils` path while keeping Rust 1.88.
