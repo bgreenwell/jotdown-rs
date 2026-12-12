@@ -26,13 +26,18 @@ mod selector_terminal {
 
     impl Selector {
         fn start(jd_dir: &std::path::Path) -> Result<Self> {
-            let pair = native_pty_system().openpty(PtySize {
-                rows: 30,
-                cols: 120,
-                pixel_width: 0,
-                pixel_height: 0,
-            })?;
+            let pair = native_pty_system()
+                .openpty(PtySize {
+                    rows: 30,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .context("Could not create selector test terminal")?;
             let mut command = CommandBuilder::new("sh");
+            // portable-pty otherwise starts in the account's home directory,
+            // which does not exist for Nix's isolated build user.
+            command.cwd(jd_dir);
             // Keep the selected ID separate from the terminal UI on stderr.
             command.args(["-c", "exec \"$1\" select > \"$2\"", "jd-selector-test"]);
             command.arg(assert_cmd::cargo::cargo_bin("jd"));
@@ -41,7 +46,10 @@ mod selector_terminal {
             command.env("TERM", "xterm-256color");
             command.env("SKIM_DEFAULT_OPTIONS", "");
             command.env_remove("JD_ACTIVE_NOTEBOOK");
-            let child = pair.slave.spawn_command(command)?;
+            let child = pair
+                .slave
+                .spawn_command(command)
+                .context("Could not start selector test process")?;
             drop(pair.slave);
             let mut reader = pair.master.try_clone_reader()?;
             let input = pair.master.take_writer()?;
