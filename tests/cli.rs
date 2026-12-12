@@ -1,11 +1,166 @@
 use assert_cmd::Command;
-use chrono::Local;
+use jiff::ZonedDateTime;
 use predicates::prelude::*;
 use std::fs;
 use std::path::PathBuf;
 use tempfile::{tempdir, TempDir};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[cfg(unix)]
+mod selector_terminal {
+    use super::*;
+    use anyhow::{bail, Context, Result};
+    use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+    use std::io::{Read, Write};
+    use std::sync::mpsc::{self, Receiver};
+    use std::time::{Duration, Instant};
+
+    struct Selector {
+        child: Box<dyn Child + Send + Sync>,
+        _master: Box<dyn MasterPty + Send>,
+        input: Box<dyn Write + Send>,
+        output: Receiver<Vec<u8>>,
+        transcript: String,
+    }
+
+    impl Selector {
+        fn start(jd_dir: &std::path::Path) -> Result<Self> {
+            let pair = native_pty_system()
+                .openpty(PtySize {
+                    rows: 30,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .context("Could not create selector test terminal")?;
+            let mut command = CommandBuilder::new("sh");
+            // portable-pty otherwise starts in the account's home directory,
+            // which does not exist for Nix's isolated build user.
+            command.cwd(jd_dir);
+            // Keep the selected ID separate from the terminal UI on stderr.
+            command.args(["-c", "exec \"$1\" select > \"$2\"", "jd-selector-test"]);
+            command.arg(assert_cmd::cargo::cargo_bin("jd"));
+            command.arg(jd_dir.join("selection.txt"));
+            command.env("JD_DIR", jd_dir);
+            command.env("TERM", "xterm-256color");
+            command.env("SKIM_DEFAULT_OPTIONS", "");
+            command.env_remove("JD_ACTIVE_NOTEBOOK");
+            let child = pair
+                .slave
+                .spawn_command(command)
+                .context("Could not start selector test process")?;
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader()?;
+            let input = pair.master.take_writer()?;
+            let (tx, output) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buffer = [0; 8192];
+                while let Ok(count) = reader.read(&mut buffer) {
+                    if count == 0 || tx.send(buffer[..count].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(Self {
+                child,
+                _master: pair.master,
+                input,
+                output,
+                transcript: String::new(),
+            })
+        }
+
+        fn send(&mut self, keys: &[u8]) -> Result<()> {
+            self.input.write_all(keys)?;
+            self.input.flush()?;
+            Ok(())
+        }
+
+        fn wait_for(&mut self, expected: &str) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !self.transcript.contains(expected) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let bytes = self.output.recv_timeout(remaining).with_context(|| {
+                    format!("Selector did not display {expected:?}: {}", self.transcript)
+                })?;
+                self.transcript.push_str(&String::from_utf8_lossy(&bytes));
+                // Act as a terminal when the backend requests cursor position.
+                if self.transcript.contains("\x1b[6n") {
+                    self.send(b"\x1b[1;1R")?;
+                    self.transcript = self.transcript.replace("\x1b[6n", "");
+                }
+            }
+            self.transcript.clear();
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = self.child.try_wait()? {
+                    anyhow::ensure!(status.success(), "Selector failed: {status:?}");
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    bail!("Selector did not exit after accept/abort");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for Selector {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn notes(jd_dir: &std::path::Path) -> Result<()> {
+        let entries = jd_dir.join("notebooks/default");
+        fs::write(
+            entries.join("2025-01-01-120000.md"),
+            "needle café\nTARGET_PREVIEW\n",
+        )?;
+        fs::write(
+            entries.join("2025-01-02-120000.md"),
+            "other\nOTHER_PREVIEW\n",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn select_filters_unicode_notes_and_prints_only_the_id() -> Result<()> {
+        let (_temp, jd_dir) = setup();
+        notes(&jd_dir)?;
+        let mut selector = Selector::start(&jd_dir)?;
+        selector.wait_for("OTHER_PREVIEW")?;
+        selector.send("café".as_bytes())?;
+        selector.wait_for("TARGET_PREVIEW")?;
+        selector.send(b"\r")?;
+        selector.finish()?;
+        assert_eq!(
+            fs::read_to_string(jd_dir.join("selection.txt"))?,
+            "2025-01-01-120000\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn select_supports_arrow_navigation_and_cancellation() -> Result<()> {
+        let (_temp, jd_dir) = setup();
+        notes(&jd_dir)?;
+        let mut selector = Selector::start(&jd_dir)?;
+        selector.wait_for("OTHER_PREVIEW")?;
+        selector.send(b"\x1b[B")?;
+        selector.wait_for("TARGET_PREVIEW")?;
+        selector.send(b"\x1b")?;
+        selector.finish()?;
+        assert!(fs::read(jd_dir.join("selection.txt"))?.is_empty());
+        Ok(())
+    }
+}
 
 // Helper function to set up a test environment
 // This creates the `notebooks/default` structure to ensure all
@@ -264,9 +419,9 @@ fn test_time_based_commands_and_compile() -> TestResult {
     let entries_dir = jd_dir.join("notebooks").join("default");
 
     // Create a note for today
-    let today = Local::now().date_naive();
+    let today = ZonedDateTime::now().date();
     fs::write(
-        entries_dir.join(format!("{}-120000.md", today.format("%Y-%m-%d"))),
+        entries_dir.join(format!("{}-120000.md", today.strftime("%Y-%m-%d"))),
         "note for today",
     )?;
 
@@ -278,6 +433,128 @@ fn test_time_based_commands_and_compile() -> TestResult {
         .success()
         .stdout(predicate::str::contains("note for today"));
 
+    Ok(())
+}
+
+#[test]
+fn date_filters_preserve_leap_days_and_inclusive_ranges() -> TestResult {
+    let (_temp_dir, jd_dir) = setup();
+    let entries = jd_dir.join("notebooks/default");
+    for id in [
+        "2024-02-28-120000",
+        "2024-02-29",
+        "2024-02-29-120000",
+        "2024-03-01-120000",
+        "2024-03-02-120000",
+        "東京のノート",
+    ] {
+        fs::write(entries.join(format!("{id}.md")), id)?;
+    }
+    for (date_spec, expected) in [
+        ("2024-02-29", vec!["2024-02-29", "2024-02-29-120000"]),
+        (
+            "2024-02-29..2024-03-01",
+            vec!["2024-02-29", "2024-02-29-120000", "2024-03-01-120000"],
+        ),
+        ("2024-03-02..2024-02-28", vec![]),
+    ] {
+        let output = Command::cargo_bin("jd")?
+            .args(["on", date_spec, "--format", "json"])
+            .env("JD_DIR", &jd_dir)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let notes: Vec<serde_json::Value> = serde_json::from_slice(&output)?;
+        let ids: Vec<&str> = notes
+            .iter()
+            .map(|note| note["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+    Command::cargo_bin("jd")?
+        .args(["on", "2023-02-29"])
+        .env("JD_DIR", &jd_dir)
+        .assert()
+        .failure();
+    Ok(())
+}
+
+#[test]
+fn date_commands_and_filenames_follow_the_selected_time_zone() -> TestResult {
+    use jiff::{civil::DateTime, tz::TimeZone, Span};
+
+    for zone_name in ["Etc/GMT+12", "Pacific/Kiritimati"] {
+        let (_temp_dir, jd_dir) = setup();
+        let entries = jd_dir.join("notebooks/default");
+        let zone = TimeZone::get(zone_name)?;
+        let local_now = || ZonedDateTime::now().with_time_zone(zone.clone());
+        let before = local_now();
+        Command::cargo_bin("jd")?
+            .arg("timezone capture")
+            .env("JD_DIR", &jd_dir)
+            .env("TZ", zone_name)
+            .assert()
+            .success();
+        let after = local_now();
+        let path = fs::read_dir(&entries)?.next().unwrap()?.path();
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let captured = DateTime::strptime("%Y-%m-%d-%H%M%S", stem)?;
+        assert!(captured >= before.datetime().with().subsec_nanosecond(0).build()?);
+        assert!(captured <= after.datetime());
+        fs::remove_file(path)?;
+
+        let anchor = local_now().date();
+        let mut dates = Vec::new();
+        for days_back in -1..=8 {
+            let date = anchor.checked_sub(Span::new().days(days_back))?;
+            fs::write(entries.join(format!("{date}.md")), "calendar fixture")?;
+            dates.push(date);
+        }
+        dates.sort();
+        for command in ["today", "yesterday", "week"] {
+            let before = local_now().date();
+            let output = Command::cargo_bin("jd")?
+                .arg(command)
+                .args(["--format", "json"])
+                .env("JD_DIR", &jd_dir)
+                .env("TZ", zone_name)
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let after = local_now().date();
+            let notes: Vec<serde_json::Value> = serde_json::from_slice(&output)?;
+            let ids: Vec<String> = notes
+                .iter()
+                .map(|note| note["id"].as_str().unwrap().to_owned())
+                .collect();
+            // Allow the subprocess to cross midnight without making the test flaky.
+            let mut possibilities = Vec::new();
+            for today in [before, after] {
+                let start = match command {
+                    "yesterday" => today.yesterday()?,
+                    "week" => today
+                        .checked_sub(Span::new().days(today.weekday().to_sunday_zero_offset()))?,
+                    _ => today,
+                };
+                let end = if command == "yesterday" { start } else { today };
+                possibilities.push(
+                    dates
+                        .iter()
+                        .filter(|&&date| date >= start && date <= end)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            assert!(
+                possibilities.contains(&ids),
+                "{zone_name} {command}: {ids:?}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1534,7 +1811,7 @@ mod manipulation {
             .assert()
             .success();
 
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let today = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
         let old_path = jd_dir
             .join("notebooks")
             .join("default")
@@ -1736,7 +2013,7 @@ mod daily {
     #[test]
     fn test_daily_note_lifecycle() -> TestResult {
         let (_temp_dir, jd_dir) = setup();
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let today = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
         let filename = format!("{}.md", today);
 
         // 1. Create daily note

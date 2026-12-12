@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Result;
-use chrono::Local;
+use jiff::ZonedDateTime;
 use uuid::Uuid;
 
 use crate::helpers::{self, get_templates_dir, Frontmatter};
 
 /// Atomically publishes a fresh note, retrying filename collisions.
 fn create_note(entries_dir: &Path, content: &str) -> Result<PathBuf> {
-    let base = Local::now().format("%Y-%m-%d-%H%M%S").to_string();
+    let base = ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S").to_string();
     let encoded = helpers::encode_note(content)?;
     for n in 0..=u32::MAX {
         let filename = if n == 0 {
@@ -79,7 +79,7 @@ pub fn command_new(
 ) -> Result<()> {
     // Fail early, before creating the note file, if no editor is available.
     helpers::get_editor()?;
-    let now = Local::now();
+    let now = ZonedDateTime::now();
     let mut tpl_name = template_name.unwrap_or_else(|| "default".to_string());
     if !tpl_name.ends_with(".md") {
         tpl_name.push_str(".md");
@@ -119,7 +119,10 @@ pub fn command_new(
         // Build the full substitution table up front, then apply all
         // replacements in a single pass to prevent double-substitution.
         let mut substitutions: Vec<(String, String)> = vec![
-            ("{{date}}".to_string(), now.to_rfc3339()),
+            (
+                "{{date}}".to_string(),
+                crate::calendar::template_timestamp(&now),
+            ),
             ("{{uuid}}".to_string(), uuid),
             ("{{project_dir}}".to_string(), project_dir),
             ("{{branch}}".to_string(), branch),
