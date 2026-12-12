@@ -7,6 +7,161 @@ use tempfile::{tempdir, TempDir};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[cfg(unix)]
+mod selector_terminal {
+    use super::*;
+    use anyhow::{bail, Context, Result};
+    use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+    use std::io::{Read, Write};
+    use std::sync::mpsc::{self, Receiver};
+    use std::time::{Duration, Instant};
+
+    struct Selector {
+        child: Box<dyn Child + Send + Sync>,
+        _master: Box<dyn MasterPty + Send>,
+        input: Box<dyn Write + Send>,
+        output: Receiver<Vec<u8>>,
+        transcript: String,
+    }
+
+    impl Selector {
+        fn start(jd_dir: &std::path::Path) -> Result<Self> {
+            let pair = native_pty_system()
+                .openpty(PtySize {
+                    rows: 30,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .context("Could not create selector test terminal")?;
+            let mut command = CommandBuilder::new("sh");
+            // portable-pty otherwise starts in the account's home directory,
+            // which does not exist for Nix's isolated build user.
+            command.cwd(jd_dir);
+            // Keep the selected ID separate from the terminal UI on stderr.
+            command.args(["-c", "exec \"$1\" select > \"$2\"", "jd-selector-test"]);
+            command.arg(assert_cmd::cargo::cargo_bin("jd"));
+            command.arg(jd_dir.join("selection.txt"));
+            command.env("JD_DIR", jd_dir);
+            command.env("TERM", "xterm-256color");
+            command.env("SKIM_DEFAULT_OPTIONS", "");
+            command.env_remove("JD_ACTIVE_NOTEBOOK");
+            let child = pair
+                .slave
+                .spawn_command(command)
+                .context("Could not start selector test process")?;
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader()?;
+            let input = pair.master.take_writer()?;
+            let (tx, output) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buffer = [0; 8192];
+                while let Ok(count) = reader.read(&mut buffer) {
+                    if count == 0 || tx.send(buffer[..count].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(Self {
+                child,
+                _master: pair.master,
+                input,
+                output,
+                transcript: String::new(),
+            })
+        }
+
+        fn send(&mut self, keys: &[u8]) -> Result<()> {
+            self.input.write_all(keys)?;
+            self.input.flush()?;
+            Ok(())
+        }
+
+        fn wait_for(&mut self, expected: &str) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !self.transcript.contains(expected) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let bytes = self.output.recv_timeout(remaining).with_context(|| {
+                    format!("Selector did not display {expected:?}: {}", self.transcript)
+                })?;
+                self.transcript.push_str(&String::from_utf8_lossy(&bytes));
+                // Act as a terminal when the backend requests cursor position.
+                if self.transcript.contains("\x1b[6n") {
+                    self.send(b"\x1b[1;1R")?;
+                    self.transcript = self.transcript.replace("\x1b[6n", "");
+                }
+            }
+            self.transcript.clear();
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = self.child.try_wait()? {
+                    anyhow::ensure!(status.success(), "Selector failed: {status:?}");
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    bail!("Selector did not exit after accept/abort");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for Selector {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn notes(jd_dir: &std::path::Path) -> Result<()> {
+        let entries = jd_dir.join("notebooks/default");
+        fs::write(
+            entries.join("2025-01-01-120000.md"),
+            "needle café\nTARGET_PREVIEW\n",
+        )?;
+        fs::write(
+            entries.join("2025-01-02-120000.md"),
+            "other\nOTHER_PREVIEW\n",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn select_filters_unicode_notes_and_prints_only_the_id() -> Result<()> {
+        let (_temp, jd_dir) = setup();
+        notes(&jd_dir)?;
+        let mut selector = Selector::start(&jd_dir)?;
+        selector.wait_for("OTHER_PREVIEW")?;
+        selector.send("café".as_bytes())?;
+        selector.wait_for("TARGET_PREVIEW")?;
+        selector.send(b"\r")?;
+        selector.finish()?;
+        assert_eq!(
+            fs::read_to_string(jd_dir.join("selection.txt"))?,
+            "2025-01-01-120000\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn select_supports_arrow_navigation_and_cancellation() -> Result<()> {
+        let (_temp, jd_dir) = setup();
+        notes(&jd_dir)?;
+        let mut selector = Selector::start(&jd_dir)?;
+        selector.wait_for("OTHER_PREVIEW")?;
+        selector.send(b"\x1b[B")?;
+        selector.wait_for("TARGET_PREVIEW")?;
+        selector.send(b"\x1b")?;
+        selector.finish()?;
+        assert!(fs::read(jd_dir.join("selection.txt"))?.is_empty());
+        Ok(())
+    }
+}
+
 // Helper function to set up a test environment
 // This creates the `notebooks/default` structure to ensure all
 // existing tests run in the default notebook context.
