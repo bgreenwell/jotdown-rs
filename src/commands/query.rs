@@ -10,7 +10,6 @@ use crate::helpers::{self, get_notebooks_dir};
 // Conditionally compile everything related to skim (fuzzy finder).
 #[cfg(not(windows))]
 use {
-    crossbeam_channel::unbounded,
     skim::prelude::*,
     std::{borrow::Cow, sync::Arc},
 };
@@ -115,12 +114,10 @@ pub fn command_select(entries_dir: &Path) -> Result<()> {
     let options = SkimOptionsBuilder::default()
         .multi(false)
         .reverse(true)
-        .preview(Some(""))
+        .preview(Some(String::new()))
         .build()?;
 
-    type SkimChannel = (Sender<Arc<dyn SkimItem>>, Receiver<Arc<dyn SkimItem>>);
-
-    let (tx, rx): SkimChannel = unbounded();
+    let (tx, rx): (SkimItemSender, SkimItemReceiver) = unbounded();
 
     for note in notes {
         let display_text = format!(
@@ -133,17 +130,15 @@ pub fn command_select(entries_dir: &Path) -> Result<()> {
             display_text,
             content: note.content,
         };
-        let _ = tx.send(Arc::new(item));
+        tx.send(Arc::new(item))?;
     }
     drop(tx);
 
-    let skim_output = Skim::run_with(&options, Some(rx));
-
-    if let Some(output) = skim_output {
+    if let Some(output) = Skim::run_with(&options, Some(rx)) {
         if output.is_abort {
             return Ok(());
         }
-        for item in output.selected_items.iter() {
+        for item in &output.selected_items {
             println!("{}", item.output());
         }
     }
