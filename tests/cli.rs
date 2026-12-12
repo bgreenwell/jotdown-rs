@@ -1,5 +1,5 @@
 use assert_cmd::Command;
-use chrono::Local;
+use jiff::ZonedDateTime;
 use predicates::prelude::*;
 use std::fs;
 use std::path::PathBuf;
@@ -264,9 +264,9 @@ fn test_time_based_commands_and_compile() -> TestResult {
     let entries_dir = jd_dir.join("notebooks").join("default");
 
     // Create a note for today
-    let today = Local::now().date_naive();
+    let today = ZonedDateTime::now().date();
     fs::write(
-        entries_dir.join(format!("{}-120000.md", today.format("%Y-%m-%d"))),
+        entries_dir.join(format!("{}-120000.md", today.strftime("%Y-%m-%d"))),
         "note for today",
     )?;
 
@@ -278,6 +278,128 @@ fn test_time_based_commands_and_compile() -> TestResult {
         .success()
         .stdout(predicate::str::contains("note for today"));
 
+    Ok(())
+}
+
+#[test]
+fn date_filters_preserve_leap_days_and_inclusive_ranges() -> TestResult {
+    let (_temp_dir, jd_dir) = setup();
+    let entries = jd_dir.join("notebooks/default");
+    for id in [
+        "2024-02-28-120000",
+        "2024-02-29",
+        "2024-02-29-120000",
+        "2024-03-01-120000",
+        "2024-03-02-120000",
+        "東京のノート",
+    ] {
+        fs::write(entries.join(format!("{id}.md")), id)?;
+    }
+    for (date_spec, expected) in [
+        ("2024-02-29", vec!["2024-02-29", "2024-02-29-120000"]),
+        (
+            "2024-02-29..2024-03-01",
+            vec!["2024-02-29", "2024-02-29-120000", "2024-03-01-120000"],
+        ),
+        ("2024-03-02..2024-02-28", vec![]),
+    ] {
+        let output = Command::cargo_bin("jd")?
+            .args(["on", date_spec, "--format", "json"])
+            .env("JD_DIR", &jd_dir)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let notes: Vec<serde_json::Value> = serde_json::from_slice(&output)?;
+        let ids: Vec<&str> = notes
+            .iter()
+            .map(|note| note["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+    Command::cargo_bin("jd")?
+        .args(["on", "2023-02-29"])
+        .env("JD_DIR", &jd_dir)
+        .assert()
+        .failure();
+    Ok(())
+}
+
+#[test]
+fn date_commands_and_filenames_follow_the_selected_time_zone() -> TestResult {
+    use jiff::{civil::DateTime, tz::TimeZone, Span};
+
+    for zone_name in ["Etc/GMT+12", "Pacific/Kiritimati"] {
+        let (_temp_dir, jd_dir) = setup();
+        let entries = jd_dir.join("notebooks/default");
+        let zone = TimeZone::get(zone_name)?;
+        let local_now = || ZonedDateTime::now().with_time_zone(zone.clone());
+        let before = local_now();
+        Command::cargo_bin("jd")?
+            .arg("timezone capture")
+            .env("JD_DIR", &jd_dir)
+            .env("TZ", zone_name)
+            .assert()
+            .success();
+        let after = local_now();
+        let path = fs::read_dir(&entries)?.next().unwrap()?.path();
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let captured = DateTime::strptime("%Y-%m-%d-%H%M%S", stem)?;
+        assert!(captured >= before.datetime().with().subsec_nanosecond(0).build()?);
+        assert!(captured <= after.datetime());
+        fs::remove_file(path)?;
+
+        let anchor = local_now().date();
+        let mut dates = Vec::new();
+        for days_back in -1..=8 {
+            let date = anchor.checked_sub(Span::new().days(days_back))?;
+            fs::write(entries.join(format!("{date}.md")), "calendar fixture")?;
+            dates.push(date);
+        }
+        dates.sort();
+        for command in ["today", "yesterday", "week"] {
+            let before = local_now().date();
+            let output = Command::cargo_bin("jd")?
+                .arg(command)
+                .args(["--format", "json"])
+                .env("JD_DIR", &jd_dir)
+                .env("TZ", zone_name)
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let after = local_now().date();
+            let notes: Vec<serde_json::Value> = serde_json::from_slice(&output)?;
+            let ids: Vec<String> = notes
+                .iter()
+                .map(|note| note["id"].as_str().unwrap().to_owned())
+                .collect();
+            // Allow the subprocess to cross midnight without making the test flaky.
+            let mut possibilities = Vec::new();
+            for today in [before, after] {
+                let start = match command {
+                    "yesterday" => today.yesterday()?,
+                    "week" => today
+                        .checked_sub(Span::new().days(today.weekday().to_sunday_zero_offset()))?,
+                    _ => today,
+                };
+                let end = if command == "yesterday" { start } else { today };
+                possibilities.push(
+                    dates
+                        .iter()
+                        .filter(|&&date| date >= start && date <= end)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            assert!(
+                possibilities.contains(&ids),
+                "{zone_name} {command}: {ids:?}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1534,7 +1656,7 @@ mod manipulation {
             .assert()
             .success();
 
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let today = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
         let old_path = jd_dir
             .join("notebooks")
             .join("default")
@@ -1736,7 +1858,7 @@ mod daily {
     #[test]
     fn test_daily_note_lifecycle() -> TestResult {
         let (_temp_dir, jd_dir) = setup();
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let today = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
         let filename = format!("{}.md", today);
 
         // 1. Create daily note

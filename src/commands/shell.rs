@@ -122,7 +122,7 @@ pub fn command_shell() -> Result<()> {
     let startup_message = format!(
         "jd v{} | {} | {} jots in '{}'\nTip: {}",
         VERSION,
-        chrono::Local::now().format("%Y-%m-%d"),
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%d"),
         note_count,
         active_notebook,
         tip
