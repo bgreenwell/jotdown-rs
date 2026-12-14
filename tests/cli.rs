@@ -148,6 +148,17 @@ mod selector_terminal {
     }
 
     #[test]
+    fn select_accepts_an_empty_notebook_without_printing_an_id() -> Result<()> {
+        let (_temp, jd_dir) = setup();
+        let mut selector = Selector::start(&jd_dir)?;
+        selector.wait_for(">")?;
+        selector.send(b"\r")?;
+        selector.finish()?;
+        assert!(fs::read(jd_dir.join("selection.txt"))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn select_supports_arrow_navigation_and_cancellation() -> Result<()> {
         let (_temp, jd_dir) = setup();
         notes(&jd_dir)?;

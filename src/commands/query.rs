@@ -10,6 +10,7 @@ use crate::helpers::{self, get_notebooks_dir};
 // Conditionally compile everything related to skim (fuzzy finder).
 #[cfg(not(windows))]
 use {
+    anyhow::Context,
     skim::prelude::*,
     std::{borrow::Cow, sync::Arc},
 };
@@ -114,11 +115,12 @@ pub fn command_select(entries_dir: &Path) -> Result<()> {
     let options = SkimOptionsBuilder::default()
         .multi(false)
         .reverse(true)
-        .preview(Some(String::new()))
+        .preview("")
         .build()?;
 
     let (tx, rx): (SkimItemSender, SkimItemReceiver) = unbounded();
 
+    let mut items: Vec<Arc<dyn SkimItem>> = Vec::with_capacity(notes.len());
     for note in notes {
         let display_text = format!(
             "{} | {}",
@@ -130,17 +132,19 @@ pub fn command_select(entries_dir: &Path) -> Result<()> {
             display_text,
             content: note.content,
         };
-        tx.send(Arc::new(item))?;
+        items.push(Arc::new(item));
     }
+    tx.send(items)?;
     drop(tx);
 
-    if let Some(output) = Skim::run_with(&options, Some(rx)) {
-        if output.is_abort {
-            return Ok(());
-        }
-        for item in &output.selected_items {
-            println!("{}", item.output());
-        }
+    let output = Skim::run_with(options, Some(rx))
+        .map_err(|error| anyhow::Error::from_boxed(error.into()))
+        .context("Could not run note selector")?;
+    if output.is_abort {
+        return Ok(());
+    }
+    for item in &output.selected_items {
+        println!("{}", item.output());
     }
 
     Ok(())
