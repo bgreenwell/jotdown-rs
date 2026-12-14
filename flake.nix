@@ -33,6 +33,9 @@
           };
           doCheck = true;
 
+          # Hermetic builds cannot read the host's IANA time-zone database.
+          TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+
           nativeBuildInputs = [ pkgs.git pkgs.pkg-config ];
           buildInputs = [ pkgs.zstd pkgs.oniguruma ];
 

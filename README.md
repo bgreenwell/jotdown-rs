@@ -5,7 +5,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/bgreenwell/jotdown-rs/ci.yml?style=for-the-badge)](https://github.com/bgreenwell/jotdown-rs/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/jotdown-rs.svg?style=for-the-badge)](https://crates.io/crates/jotdown-rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.91%2B-orange.svg?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
 [![Easy Install](https://img.shields.io/badge/Easy%20Install-Homebrew%20%7C%20Scoop-FBB040?style=for-the-badge)](#installation)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-blue?style=for-the-badge)](https://github.com/bgreenwell/jotdown-rs/releases/latest)
 
@@ -565,7 +565,9 @@ Place Markdown files in the `templates/` subdirectory of your `jd` root. Use var
 
 Open an issue or submit a pull request on GitHub.
 
-Validate changes with `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. CI also checks Rust 1.88 compatibility and runs `cargo audit` against current RustSec advisories on pull requests and weekly. Advisory warnings remain visible; there is no blanket ignore list.
+Validate changes with `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. CI also checks Rust 1.91 compatibility and runs `cargo audit` against current RustSec advisories on pull requests and weekly. Advisory warnings remain visible; there is no blanket ignore list.
+
+See [dependency maintenance](DEPENDENCY_MAINTENANCE.md) for the remaining upstream warnings, migration criteria, and verification steps.
 
 ## License
 

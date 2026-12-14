@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use chrono::{Datelike, Local, NaiveDate};
+use jiff::{civil::Date, ZonedDateTime};
 
 use crate::cli::OutputFormat;
 use crate::helpers::{self, get_notebooks_dir};
@@ -10,7 +10,7 @@ use crate::helpers::{self, get_notebooks_dir};
 // Conditionally compile everything related to skim (fuzzy finder).
 #[cfg(not(windows))]
 use {
-    crossbeam_channel::unbounded,
+    anyhow::Context,
     skim::prelude::*,
     std::{borrow::Cow, sync::Arc},
 };
@@ -115,13 +115,12 @@ pub fn command_select(entries_dir: &Path) -> Result<()> {
     let options = SkimOptionsBuilder::default()
         .multi(false)
         .reverse(true)
-        .preview(Some(""))
+        .preview("")
         .build()?;
 
-    type SkimChannel = (Sender<Arc<dyn SkimItem>>, Receiver<Arc<dyn SkimItem>>);
+    let (tx, rx): (SkimItemSender, SkimItemReceiver) = unbounded();
 
-    let (tx, rx): SkimChannel = unbounded();
-
+    let mut items: Vec<Arc<dyn SkimItem>> = Vec::with_capacity(notes.len());
     for note in notes {
         let display_text = format!(
             "{} | {}",
@@ -133,19 +132,19 @@ pub fn command_select(entries_dir: &Path) -> Result<()> {
             display_text,
             content: note.content,
         };
-        let _ = tx.send(Arc::new(item));
+        items.push(Arc::new(item));
     }
+    tx.send(items)?;
     drop(tx);
 
-    let skim_output = Skim::run_with(&options, Some(rx));
-
-    if let Some(output) = skim_output {
-        if output.is_abort {
-            return Ok(());
-        }
-        for item in output.selected_items.iter() {
-            println!("{}", item.output());
-        }
+    let output = Skim::run_with(options, Some(rx))
+        .map_err(|error| anyhow::Error::from_boxed(error.into()))
+        .context("Could not run note selector")?;
+    if output.is_abort {
+        return Ok(());
+    }
+    for item in &output.selected_items {
+        println!("{}", item.output());
     }
 
     Ok(())
@@ -229,11 +228,11 @@ pub fn command_tags_filter(
 
 pub fn command_by_date_filter(
     entries_dir: &Path,
-    date: NaiveDate,
+    date: Date,
     compile: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let date_prefix = date.format("%Y-%m-%d").to_string();
+    let date_prefix = date.strftime("%Y-%m-%d").to_string();
     if format == OutputFormat::Human {
         println!("Finding jots from {date_prefix}...");
     }
@@ -249,17 +248,17 @@ pub fn command_by_date_filter(
 }
 
 pub fn command_today(entries_dir: &Path, compile: bool, format: OutputFormat) -> Result<()> {
-    command_by_date_filter(entries_dir, Local::now().date_naive(), compile, format)
+    command_by_date_filter(entries_dir, ZonedDateTime::now().date(), compile, format)
 }
 
 pub fn command_yesterday(entries_dir: &Path, compile: bool, format: OutputFormat) -> Result<()> {
-    let yesterday = Local::now().date_naive() - chrono::Duration::days(1);
+    let yesterday = crate::calendar::previous_date(&ZonedDateTime::now())?;
     command_by_date_filter(entries_dir, yesterday, compile, format)
 }
 
 pub fn command_by_week(entries_dir: &Path, compile: bool, format: OutputFormat) -> Result<()> {
-    let today = Local::now().date_naive();
-    let week_start = today - chrono::Duration::days(today.weekday().num_days_from_sunday() as i64);
+    let today = ZonedDateTime::now().date();
+    let week_start = crate::calendar::week_start(today)?;
     if format == OutputFormat::Human {
         println!("Finding jots from this week (starting {week_start})...");
     }
@@ -279,12 +278,12 @@ pub fn command_by_week(entries_dir: &Path, compile: bool, format: OutputFormat) 
 }
 
 /// Extracts the date from a jd-generated note ID (`YYYY-MM-DD…`), if any.
-fn note_date_from_id(id: &str) -> Option<NaiveDate> {
+fn note_date_from_id(id: &str) -> Option<Date> {
     let prefix = id.get(..10)?;
     if !prefix.is_ascii() {
         return None;
     }
-    NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
+    Date::strptime("%Y-%m-%d", prefix).ok()
 }
 
 pub fn command_on(
@@ -297,11 +296,11 @@ pub fn command_on(
 
     let (start_date, end_date) = if let Some((start_str, end_str)) = date_spec.split_once("..") {
         (
-            NaiveDate::parse_from_str(start_str, "%Y-%m-%d")?,
-            NaiveDate::parse_from_str(end_str, "%Y-%m-%d")?,
+            Date::strptime("%Y-%m-%d", start_str)?,
+            Date::strptime("%Y-%m-%d", end_str)?,
         )
     } else {
-        let date = NaiveDate::parse_from_str(date_spec, "%Y-%m-%d")?;
+        let date = Date::strptime("%Y-%m-%d", date_spec)?;
         return command_by_date_filter(entries_dir, date, compile, format);
     };
 

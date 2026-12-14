@@ -55,11 +55,11 @@ jobs:
         run: nix build -L
 
   msrv:
-    name: Rust 1.88 compatibility
+    name: Rust 1.91 compatibility
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.91.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
